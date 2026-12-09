@@ -95,6 +95,10 @@ def a_chantier(db: sqlite3.Connection) -> int:
     run(db, branch, MERGED + HOUR, "success", [("tests", "vps", 999)])  # after: not its
     store.insert(db, "deployment", [{"project": REPO, "run_id": 1, "head_sha": "m",
         "at": MERGED + 2 * HOUR, "url": "d"}])  # fmt: skip
+    db.execute(  # what `prod.py` kept: that deployment carries its merge
+        "UPDATE pull_merged SET prod_at = ?, prod_sha = 'm' WHERE number = 832",
+        (MERGED + 2 * HOUR,),
+    )
     return last
 
 
@@ -112,6 +116,7 @@ def test_a_chantier_pr_shows_its_tokens_times_ci_and_size(
         "opened": MERGED - 5 * HOUR,
         "merged": MERGED,
         "prod": MERGED + 2 * HOUR,
+        "prod_state": "prod",
     }
     ci = stats["ci"]
     # two runs judged it (the cancelled one judged nothing): not green at once
@@ -133,10 +138,22 @@ def test_a_pr_outside_any_chantier_has_unknown_tokens_never_zero(
     assert stats is not None
     assert (stats["spec"], stats["tokens"]) == (None, None)
     assert stats["times"]["published"] is None and stats["times"]["prod"] is None
+    assert stats["times"]["prod_state"] == "not_yet"  # no deployment after it
     # no run recorded, no size read: unknown, not zero
     assert stats["ci"] == {"runs": None, "first_green": None, "minutes": None,
                            "failed_tests": [], "last_run_url": None}  # fmt: skip
     assert set(stats["size"].values()) == {None}
+
+
+def test_its_state_in_prod_is_the_one_its_line_says(db: sqlite3.Connection) -> None:
+    """Spec tracerworks-dev#38: `prod.py`'s answer — a deployment ended after
+    the merge but its content was not read yet: unknown, never « in prod »."""
+    pull(db, 903, "fix/x", None)
+    store.insert(db, "deployment", [{"project": REPO, "run_id": 2, "head_sha": "n",
+        "at": MERGED + HOUR, "url": "d"}])  # fmt: skip
+    stats = pull_stats(db, REPO, CI, 903)
+    assert stats is not None
+    assert (stats["times"]["prod"], stats["times"]["prod_state"]) == (None, "unknown")
 
 
 def test_failed_tests_are_unknown_while_a_failed_job_s_log_is_unread(

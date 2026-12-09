@@ -125,11 +125,27 @@ class Tmux:
             "tmux send-keys",
         )
 
+    def _has_session(self) -> bool:
+        return self._tmux("has-session", "-t", f"={self.session}").ok
+
+    def ensure_session(self, cwd: Path) -> None:
+        """The session, created detached when missing (spec tracerworks-dev#9):
+        the first worker of a project newly served found none (« can't find
+        session », 18/11). Two launches racing: the loser's « duplicate
+        session » is the winner's session, there."""
+        if self._has_session():
+            return
+        created = self._tmux("new-session", "-d", "-s", self.session, "-c", str(cwd))
+        if not created.ok and not self._has_session():
+            checked(created, "tmux new-session")
+
     def new_window(self, window: str, cwd: Path, argv: list[str]) -> None:
-        """Open a detached window running `argv` directly (no `sh -c`).
+        """Open a detached window running `argv` directly (no `sh -c`), in
+        the session, created first if missing.
 
         `-d` so that an attached client (the operator's) never jumps to it.
         """
+        self.ensure_session(cwd)
         checked(
             self._tmux(
                 "new-window",

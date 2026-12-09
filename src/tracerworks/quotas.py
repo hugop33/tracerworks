@@ -298,6 +298,14 @@ def _ask_actions(
     }
 
 
+def actions_cache(shared: Settings, owner: str) -> Path:
+    """Where an owner account's Actions minutes are kept between two
+    readings: one file per account of the machine (spec tracerworks-dev#3),
+    in its first project's cache — read once for all its projects."""
+    name = "actions-quota.json" if owner == shared.owner else f"actions-{owner}.json"
+    return shared.cache_dir / name
+
+
 def actions_quota(
     token_file: Path,
     user: str,

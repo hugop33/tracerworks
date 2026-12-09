@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from tests.tracerworks.fakes import FakeRunner, recorded_settings
+from tests.tracerworks.fakes import CLONE, FakeRunner, git_judges, recorded_settings
 from tracerworks import ci_revival, conflicts, store
 from tracerworks.alerts import conditions
 from tracerworks.merge_queue import GitHub
@@ -84,6 +84,7 @@ def tend(
     *,
     windows: Sequence[int] = (),
     parked: Sequence[int] = (),
+    spared: Sequence[int] = (),
     **over: Any,
 ) -> list[str]:
     return conflicts.tend(
@@ -95,6 +96,7 @@ def tend(
         windows=windows,
         parked=parked,
         tell=world.tell,
+        spared=spared,
     )
 
 
@@ -180,6 +182,42 @@ def test_a_parked_worker_is_left_to_its_resume(
     assert conflicts.silent(db, settings.github_repo) == []
 
 
+def test_a_conflict_git_merges_is_never_told(
+    db: sqlite3.Connection, settings: Settings
+) -> None:
+    """Spec tracerworks-dev#95: GitHub's `CONFLICTING`, settled by
+    tracerworks's own merge (`false_conflicts`) — no episode, no wake, no
+    comment, whoever is on it."""
+    world = World(settings)
+    for at in (0, 10, 60):
+        for spec in ((1779,), ()):
+            said = tend(
+                db, world, settings, "CONFLICTING", at, windows=spec, spared=[1779]
+            )
+            assert said == []
+    assert world.told == [] and world.comments == []
+    assert conflicts.open_episodes(db, settings.github_repo) == {}
+
+
+def test_an_episode_open_before_the_merge_waits_for_mergeable(
+    db: sqlite3.Connection, settings: Settings
+) -> None:
+    """Seen in conflict, then merged by tracerworks: nothing told, and the
+    episode ends when GitHub says it mergeable — never a guess."""
+    world = World(settings)
+    tend(db, world, settings, "CONFLICTING", 0, windows=[1779])
+    assert (
+        tend(db, world, settings, "CONFLICTING", 10, windows=[1779], spared=[1779])
+        == []
+    )
+    assert world.told == [] and 1779 in conflicts.open_episodes(
+        db, settings.github_repo
+    )
+    assert tend(db, world, settings, "MERGEABLE", 11, windows=[1779]) == [
+        "PR #1779: mergeable again"
+    ]
+
+
 def test_a_message_not_heard_is_tried_again(
     db: sqlite3.Connection, settings: Settings
 ) -> None:
@@ -241,10 +279,13 @@ def test_clean_s_pass_reads_the_pull_requests_once_for_both(
     fake.answer("gh", "pr", "comment", prefix=True)
     fake.answer("gh", "run", "list", prefix=True, stdout="[]")
     fake.answer("tmux", prefix=True)  # no window
+    # no worktree, a real conflict for git (spec tracerworks-dev#95)
+    fake.answer("git", "-C", CLONE, "worktree", "list", "--porcelain")
+    git_judges(fake, "a" * 40)
     clock = [float(T0)]
     out = io.StringIO()
     env = Env(settings, runner=fake, out=out, err=io.StringIO(), now=lambda: clock[0])
-    monkeypatch.setattr(merge_queue, "advance", lambda gh, s, now: [])
+    monkeypatch.setattr(merge_queue, "advance", lambda gh, s, now, **kw: [])
     cli._advance_queue(env)
     clock[0] += 10 * MIN
     cli._advance_queue(env)
@@ -256,3 +297,47 @@ def test_clean_s_pass_reads_the_pull_requests_once_for_both(
     assert fake.ran("gh", "run", "rerun") == [] and fake.ran("gh", "api") == []
     status = cli.conflict_lines(env)
     assert status == ["PR #1779 in conflict with the base for 10 min, no worker"]
+
+
+def test_clean_s_pass_merges_a_conflict_git_merges_and_tells_no_one(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec tracerworks-dev#95: no worker on #1779's branch, GitHub says it
+    in conflict, git merges it — tracerworks pushes the merge once, says it on
+    the pull request; no conflict told, no alert, the list read once a pass."""
+    from tracerworks import cli, merge_queue
+    from tracerworks.cli import Env
+
+    listed = [
+        {
+            "number": 1779, "headRefOid": "a" * 40, "headRefName": "agent/1779-x",
+            "isDraft": False, "author": {"login": "operator-login"},
+            "mergeable": "CONFLICTING", "labels": [], "statusCheckRollup": [],
+        }
+    ]  # fmt: skip
+    fake = FakeRunner()
+    fake.answer(
+        "gh", "pr", "list", "--repo", settings.github_repo, "--state", "open",
+        "--limit", "100", prefix=True, stdout=json.dumps(listed),
+    )  # fmt: skip
+    fake.answer("gh", "pr", "comment", prefix=True)
+    fake.answer("gh", "run", "list", prefix=True, stdout="[]")
+    fake.answer("tmux", prefix=True)  # no window
+    fake.answer("git", "-C", CLONE, "worktree", "list", "--porcelain")
+    git_judges(fake, "a" * 40, conflict=False)
+    clock = [float(T0)]
+    out = io.StringIO()
+    env = Env(settings, runner=fake, out=out, err=io.StringIO(), now=lambda: clock[0])
+    monkeypatch.setattr(merge_queue, "advance", lambda gh, s, now, **kw: [])
+    cli._advance_queue(env)
+    clock[0] += 10 * MIN
+    cli._advance_queue(env)  # GitHub still lists the old head in conflict
+
+    said = out.getvalue()
+    assert said.count("PR #1779: head aaaaaaa in conflict for GitHub, clean") == 1
+    assert "in conflict for 10 min" not in said
+    assert len(fake.ran("git", "-C", CLONE, "push")) == 1
+    [comment] = fake.ran("gh", "pr", "comment")
+    assert "fusionnée par tracerworks" in (comment.stdin or b"").decode()
+    assert len(fake.ran("gh", "pr", "list")) == 2  # once a pass
+    assert cli.conflict_lines(env) == []

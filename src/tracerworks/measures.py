@@ -40,6 +40,8 @@ WAIT_CAUSES = {
     "worker at rest, its CI runs": "wait_ci",
     "merge queue: testing": "wait_ci",
     "merge queue: waiting": "wait_ci",
+    # waits for another's merge (spec tracerworks-dev#59)
+    "parked: held by the lock": "wait_ci",
     "worker: waits for memory": "wait_memory",
     "no worker, the memory low": "wait_memory",
     "worker: permission": "wait_permission",
@@ -115,6 +117,13 @@ def _count(days: list[str], rows: Rows, first: float | None) -> list[float | Non
         None if since is None or d < since else round(sum(got.get(d, [])), 2)
         for d in days
     ]
+
+
+def _total(days: list[str], rows: Rows) -> list[float | None]:
+    """How many rows up to the end of each day, those before the span's first
+    included; None before the first row."""
+    got = _by_day(rows)
+    return [sum(len(v) for at, v in got.items() if at <= d) or None for d in days]
 
 
 def green_share(days: list[str], greens: Rows, reds: Rows) -> list[float | None]:
@@ -200,6 +209,8 @@ def series(
         " WHERE project = ? AND merged_at >= ?",
         (project, start),
     ).fetchall()
+    # every project's, since the first one: the same whichever is asked (#172)
+    all_merged = rows("SELECT merged_at, 1 FROM pull_merged")
     stays = db.execute(
         "SELECT left_at, left_at - entered_at, outcome FROM merge_queue"
         " WHERE project = ? AND state = 'out' AND left_at >= ?",
@@ -258,6 +269,8 @@ def series(
             [(m, 1) for m, _, _ in pulls],
             first("pull_merged", "merged_at", "project = ?", project),
         ),
+        "merged_all": _count(days, all_merged, first("pull_merged", "merged_at")),
+        "merged_total": _total(days, all_merged),
         "lead_h": _measure(
             days, [(m, (m - c) / 3600) for m, c, _ in pulls if c is not None], _median
         ),
@@ -584,6 +597,7 @@ def build_measures(
     span: int,
     *,
     pace: Pace,
+    account: str | None = None,
 ) -> dict[str, Any]:
     """The tab's one reading: the span's daily series, and the quota
     periods in progress (#2048) and the machine's last week (#2051), which no
@@ -609,7 +623,7 @@ def build_measures(
                 "period": period(db, project, ci_workflow, now, span),
                 "flaky": flaky_tests(db, project, base_branch),
                 "alerts": alert_episodes(db, now),
-                "quotas": quotas(db, now, pace),
+                "quotas": quotas(db, now, pace, account),
                 "hours": machine_hours(db, now),
             }
         except sqlite3.Error as exc:

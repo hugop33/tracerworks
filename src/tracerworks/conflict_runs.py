@@ -44,7 +44,7 @@ def concerned(pull: Open, settings: Settings) -> bool:
     return (
         pull.mergeable == "CONFLICTING"
         and pull.author in settings.trusted_logins
-        and settings.merge_queue.testing_label not in pull.labels
+        and not pull.in_test(settings.merge_queue.testing_label)
         and settings.conventions.parse_branch(pull.branch) is not None
     )
 

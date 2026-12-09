@@ -12,6 +12,11 @@ scope, is not ended whole — only the test's processes and what they started,
 inside the scope. Before the SIGKILL, /proc is read again: only what is still
 overdue is killed, never a pid used again since. Read from /proc; only the
 command's entry is kept, never the command line, which can carry a secret.
+
+On a machine of several projects (spec tracerworks-dev#3) /proc is read once
+for all (`on_the_machine`): each scope is its project's by its prefix, a test
+by that project's commands; a scope no project's prefix names is never
+touched.
 """
 
 from __future__ import annotations
@@ -21,12 +26,12 @@ import os
 import re
 import signal
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tracerworks import procfs
-from tracerworks.conventions import Conventions
+from tracerworks.conventions import Conventions, Scope, Scopes
 
 #: SIGTERM, then SIGKILL this long after for what is left
 GRACE_S = 10
@@ -54,6 +59,7 @@ class Overdue:
     command: str  # the entry of `test_commands` it runs
     minutes: int  # since its oldest test process started
     memory_mb: int  # resident, the group's (or its pids')
+    slug: str = ""  # its project's, on a machine of several
 
 
 #: a program run by one of these is named by the word after it
@@ -97,29 +103,54 @@ def overdue(
     page_kb: int | None = None,
 ) -> list[Overdue] | None:
     """The workers' overdue tests now, by spec; None when /proc is unreadable."""
+    return on_the_machine(
+        proc,
+        Scopes.alone(conventions),
+        {"": commands},
+        max_minutes,
+        ticks=ticks,
+        page_kb=page_kb,
+    )
+
+
+def on_the_machine(
+    proc: Path,
+    scopes: Scopes,
+    commands: Mapping[str, Sequence[str]],
+    max_minutes: int | Mapping[str, int],
+    *,
+    ticks: int | None = None,
+    page_kb: int | None = None,
+) -> list[Overdue] | None:
+    """Every project's workers' overdue tests now, /proc read once; each by
+    its project's `commands` (slug → its test commands) and its limit
+    (`max_minutes`, one for all or by slug: spec tracerworks-dev#123)."""
     read = procfs.processes(proc, ticks=ticks, page_kb=page_kb)
     if read is None:
         return None
     uptime, seen = read
-    scopes: dict[str, list[procfs.Process]] = {}
-    specs: dict[str, int] = {}
+    scoped: dict[str, list[procfs.Process]] = {}
+    named: dict[str, Scope] = {}
     for one in seen:
-        found_in = conventions.spec_of_scope(one.cgroup)
+        found_in = scopes.of(one.cgroup)
         if found_in is not None:
-            scopes.setdefault(found_in[0], []).append(one)
-            specs[found_in[0]] = found_in[1]
+            scoped.setdefault(found_in.unit, []).append(one)
+            named[found_in.unit] = found_in
     found: list[Overdue] = []
-    for scope, members in scopes.items():
+    for scope, members in scoped.items():
         session = min(members, key=lambda one: (one.started, one.pid))
         tests: dict[int, list[tuple[procfs.Process, str]]] = {}
+        slug = named[scope].slug
+        watched = commands.get(slug, ())
+        limit = max_minutes if isinstance(max_minutes, int) else max_minutes[slug]
         for one in members:
-            command = command_of(procfs.argv(proc, one.pid), commands)
+            command = command_of(procfs.argv(proc, one.pid), watched)
             if command is not None and one is not session:
                 tests.setdefault(one.group, []).append((one, command))
         for group, hits in tests.items():
             oldest, command = min(hits, key=lambda hit: (hit[0].started, hit[0].pid))
             minutes = int((uptime - oldest.started) // 60)
-            if minutes < max_minutes:
+            if minutes < limit:
                 continue
             whole = [one for one in seen if one.group == group]
             if group != session.group and all(one in members for one in whole):
@@ -128,15 +159,16 @@ def overdue(
                 held = _descendants([hit for hit, _ in hits], members, session)
             found.append(
                 Overdue(
-                    spec=specs[scope],
+                    spec=named[scope].spec,
                     group=group if held is whole else None,
                     pids=tuple(sorted(one.pid for one in held)),
                     command=command,
                     minutes=minutes,
                     memory_mb=sum(one.rss_kb for one in held) // 1024,
+                    slug=named[scope].slug,
                 )
             )
-    return sorted(found, key=lambda o: (o.spec, min(o.pids)))
+    return sorted(found, key=lambda o: (o.slug, o.spec, min(o.pids)))
 
 
 def _descendants(
@@ -186,7 +218,11 @@ def stop(
     left = still() or []
     survivors = []
     for one in found:
-        same = [o for o in left if o.spec == one.spec and o.command == one.command]
+        same = [
+            o
+            for o in left
+            if (o.slug, o.spec, o.command) == (one.slug, one.spec, one.command)
+        ]
         if one.group:
             survivors += [o for o in same if o.group == one.group]
         else:

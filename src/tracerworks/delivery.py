@@ -2,7 +2,8 @@
 
 Read from the history base (`store.py`) when the panel opens: the chantier's
 tokens by category (sub-agents included, as `clean` measures them), the times
-from the spec to production, its CI — attempts, green at once or not, minutes
+from the spec to production (in prod by `prod.py`'s rule, the one its line
+in Delivered says), its CI — attempts, green at once or not, minutes
 by machine, the tests that failed — and its size. What the base does not know
 is None, which the page says « unknown »: never a zero.
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from tracerworks import store, texts
+from tracerworks.prod import answers
 from tracerworks.quality import green_at_first_try
 from tracerworks.query import QueryError, open_read_only
 
@@ -22,7 +24,7 @@ _TOKENS = ("total", "input", "cache_write", "cache_read", "output")
 
 
 def build_delivery(
-    path: Path, project: str, ci_workflow: str, number: int
+    path: Path, project: str, ci_workflow: str, number: int, has_prod: bool = True
 ) -> dict[str, Any]:
     """`delivered.json?pr=<n>`: the pull request's figures, or None if the
     base has not recorded it."""
@@ -32,13 +34,18 @@ def build_delivery(
         return {"error": str(exc)}
     with closing(db):
         try:
-            return {"error": None, "pull": pull_stats(db, project, ci_workflow, number)}
+            pull = pull_stats(db, project, ci_workflow, number, has_prod)
+            return {"error": None, "pull": pull}
         except sqlite3.Error as exc:
             return {"error": texts.BASE_UNREADABLE.format(error=exc)}
 
 
 def pull_stats(
-    db: sqlite3.Connection, project: str, ci_workflow: str, number: int
+    db: sqlite3.Connection,
+    project: str,
+    ci_workflow: str,
+    number: int,
+    has_prod: bool = True,
 ) -> dict[str, Any] | None:
     row = db.execute(
         "SELECT title, url, branch, spec, created_at, merged_at, "
@@ -63,10 +70,7 @@ def pull_stats(
             (project, spec),
         ).fetchone()
         tokens = None if usage is None else dict(zip(_TOKENS, usage, strict=True))
-    prod = db.execute(
-        "SELECT min(at) FROM deployment WHERE project = ? AND at >= ?",
-        (project, merged),
-    ).fetchone()[0]
+    prod = answers(db, project, {number: merged}, has_prod)[number]
     return {
         "number": number,
         "title": title,
@@ -78,7 +82,8 @@ def pull_stats(
             "published": published,
             "opened": opened,
             "merged": merged,
-            "prod": prod,
+            "prod": prod.at,
+            "prod_state": prod.state,
         },
         "ci": _ci(db, project, ci_workflow, branch, opened, merged),
         "size": dict(zip(store.PULL_SIZE, size, strict=True)),

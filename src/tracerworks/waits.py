@@ -235,7 +235,7 @@ MEMORY_RESUME = (
 
 # --- parked red ----------------------------------------------------------------
 
-_RED_CAUSES = (chantier_state.CAUSE_PARKED_RED, "parked: conflict")
+_RED_CAUSES = (*chantier_state.RED_CAUSES, "parked: conflict")
 
 
 def stale_parked(

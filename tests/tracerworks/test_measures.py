@@ -67,9 +67,10 @@ def merged(
     when: int,
     hours: float = 5,
     closed: int | None = 2,
+    project: str = REPO,
 ) -> None:
     store.insert(db, "pull_merged", [{
-        "project": REPO, "number": number, "title": "t", "branch": f"b{number}",
+        "project": project, "number": number, "title": "t", "branch": f"b{number}",
         "created_at": when - int(hours * 3600), "merged_at": when, "url": "u",
         "closed_issues": closed}])  # fmt: skip
 
@@ -202,6 +203,41 @@ def test_merged_pulls_their_lead_time_and_the_issues_they_closed(
     assert s["tickets"][-2:] == [4, 0]
 
 
+def test_the_merges_of_every_project_together_whichever_is_asked(
+    db: sqlite3.Connection, path: Path
+) -> None:
+    merged(db, 1, at(2))
+    merged(db, 1, at(2, 12), project="owner/other")
+    merged(db, 2, at(0), project="owner/other")
+    s = measures(path)["series"]
+    assert s["merged"][-3:] == [1, 0, 0], "the project asked, alone"
+    assert s["merged_all"] == [None, None, None, None, 2, 0, 1]
+    assert s["merged_total"] == [None, None, None, None, 2, 2, 3]
+    other = build_measures(
+        path, "owner/other", "ci.yml", "main", "workflow_dispatch", NOW, 7, pace=PACE
+    )["series"]
+    assert other["merged"][-3:] == [1, 0, 1]
+    for key in ("merged_all", "merged_total"):
+        assert other[key] == s[key], "the same whichever project is asked"
+
+
+def test_a_merge_before_the_span_counts_in_the_total_alone(
+    db: sqlite3.Connection, path: Path
+) -> None:
+    merged(db, 1, at(40))
+    merged(db, 2, at(1))
+    s = measures(path)["series"]
+    assert s["merged_all"] == [0, 0, 0, 0, 0, 1, 0]
+    assert s["merged_total"] == [1, 1, 1, 1, 1, 2, 2]
+
+
+def test_nothing_merged_in_any_project_is_gaps_never_zeros(
+    db: sqlite3.Connection, path: Path
+) -> None:
+    s = measures(path)["series"]
+    assert s["merged_all"] == s["merged_total"] == [None] * 7
+
+
 def test_deployments_and_the_merge_queue(db: sqlite3.Connection, path: Path) -> None:
     store.insert(
         db,
@@ -291,7 +327,7 @@ def test_tokens_quota_and_alerts_per_day(db: sqlite3.Connection, path: Path) -> 
 def test_every_series_has_a_value_per_day(path: Path, db: sqlite3.Connection) -> None:
     got = measures(path, 30)
     assert "not_measured" not in got
-    assert len(got["series"]) == 45  # + the load and its consumers (#2280)
+    assert len(got["series"]) == 47  # + every project's merges (#172)
     assert all(len(v) == 30 for v in got["series"].values())
 
 

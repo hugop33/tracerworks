@@ -1,0 +1,71 @@
+--- a/packages/ui-patterns/src/Chart/charts/chart-line.tsx
++++ b/packages/ui-patterns/src/Chart/charts/chart-line.tsx
+@@ -89,6 +89,10 @@ export interface ChartLineProps {
+   }
+   strokeWidth?: number
+   referenceLines?: ChartReferenceLine[]
++  // tracerworks patch (ui-chart-line-dashed-now.patch): a series drawn dashed
++  // and unfilled (a projection), and vertical lines (the present instant)
++  dashedKeys?: string[]
++  referenceXLines?: { x: string | number; label?: string }[]
+ }
+ 
+ // [Joshen] JFYI - shouldn't rely on xKey's value to determine if its a time-based format
+@@ -117,6 +121,8 @@ export const ChartLine = ({
+   YAxisProps,
+   strokeWidth = 1.5,
+   referenceLines,
++  dashedKeys,
++  referenceXLines,
+ }: ChartLineProps) => {
+   const prefersReducedMotion = useReducedMotion()
+   const [focusDataIndex, setFocusDataIndex] = useState<number | null>(null)
+@@ -329,6 +335,25 @@ export const ChartLine = ({
+               stroke={line.stroke ?? CHART_COLORS.TICK}
+               strokeWidth={line.strokeWidth ?? 1.5}
+               strokeDasharray={line.strokeDasharray ?? '4 4'}
++              label={
++                line.label
++                  ? { value: line.label, position: 'insideTopRight', fontSize: 10, fill: 'var(--color-foreground-lighter)' }
++                  : undefined
++              }
++            />
++          ))}
++          {referenceXLines?.map((line) => (
++            <ReferenceLine
++              key={`x-${line.x}`}
++              x={line.x}
++              stroke={CHART_COLORS.TICK}
++              strokeWidth={1.5}
++              strokeDasharray="2 3"
++              label={
++                line.label
++                  ? { value: line.label, position: 'insideTopLeft', fontSize: 10, fill: 'var(--color-foreground-lighter)' }
++                  : undefined
++              }
+             />
+           ))}
+           {keysToRender.map((key, index) => (
+@@ -337,10 +362,21 @@ export const ChartLine = ({
+               type="step"
+               isAnimationActive={prefersReducedMotion ? false : undefined}
+               dataKey={key}
+-              fill={`url(#${gradientPrefix}-${index})`}
++              fill={dashedKeys?.includes(key) ? 'none' : `url(#${gradientPrefix}-${index})`}
+               fillOpacity={0.1}
+               stroke={resolveSeriesColor(key)}
+               strokeWidth={strokeWidth}
++              strokeDasharray={dashedKeys?.includes(key) ? '4 4' : undefined}
++              // a value alone between two gaps is a dot: an area of one point draws nothing
++              dot={(p: { index: number; cx?: number; cy?: number }) =>
++                data[p.index]?.[key] != null &&
++                data[p.index - 1]?.[key] == null &&
++                data[p.index + 1]?.[key] == null ? (
++                  <circle key={`${key}-${p.index}`} cx={p.cx} cy={p.cy} r={2.5} fill={resolveSeriesColor(key)} />
++                ) : (
++                  <g key={`${key}-${p.index}`} />
++                )
++              }
+               stackId={keysToRender.length > 1 ? `stack-${key}` : undefined}
+             />
+           ))}

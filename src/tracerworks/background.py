@@ -18,10 +18,18 @@ server (`npm exec …`, `node …`) is none. No scope (a Mac, a worker
 launched without one) or /proc unreadable: unknown, and the pane's footer
 says it (`cleanup.shells_running`). A command line is matched, never kept:
 it can carry a secret.
+
+The same reading holds a session wherever tracerworks would close it of its
+own (spec tracerworks-dev#101): parked on its open pull request, preempted
+by a better ranked red, set aside for a merge. On 01/12 a red set #2903
+aside, its second replay of four cut in the middle. `verdict` says it, and
+says nothing itself: each path has its words.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from tracerworks import procfs
@@ -71,3 +79,39 @@ def jobs(
             or any(CLAUDE_SHELL in word for word in procfs.argv(proc, one.pid))
         )
     )
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """What a worker's background jobs say of its session: HELD (its oldest
+    job `minutes` old, under `cap`; `minutes` None: no scope, the pane's
+    footer names a shell), FREE, or free PAST THE CAP (`minutes` its job's)."""
+
+    held: bool
+    minutes: int | None = None
+    cap: int = 0
+
+    @property
+    def past_cap(self) -> bool:
+        return not self.held and self.minutes is not None
+
+
+FREE = Verdict(held=False)
+
+
+def verdict(
+    proc: Path,
+    conventions: Conventions,
+    spec: int,
+    cap_minutes: int,
+    footer: Callable[[], bool],
+) -> Verdict:
+    """#spec's worker waits on a job of its own younger than `cap_minutes`
+    — its scope read, and only if it is unknown its pane's `footer`."""
+    ages = jobs(proc, conventions, spec)
+    if ages is None:
+        return Verdict(held=True, cap=cap_minutes) if footer() else FREE
+    if not ages:
+        return FREE
+    minutes = int(ages[-1] // 60)
+    return Verdict(held=minutes < cap_minutes, minutes=minutes, cap=cap_minutes)

@@ -553,6 +553,7 @@ def test_the_workers_token_has_no_switch_and_is_always_told(
         ("vanished owner/repo #7", "vanished"),
         ("merge-failed owner/repo #7", "merge_failed"),
         ("parked-red owner/repo #7", "parked_red"),
+        ("session-twice owner/repo #7", "session_twice"),
     ],
 )
 def test_each_episode_key_has_its_family(key: str, family: str) -> None:

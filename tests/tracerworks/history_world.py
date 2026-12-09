@@ -1,9 +1,7 @@
-"""What happened around the recorded world, for Livré and the events (#811).
+"""The merges and the deployments around the recorded world, for Livré (#811).
 
-Now is 2026-09-26T07:10Z; the window is 48 h. In it: PR #812 merged, deploy
-#300, ticket #502 closed, spec #600 created, chantier #620 launched, run #91
-red. Out of it (older): PR #790, deploy #302, ticket #611, spec #605, the
-launch of #605, run #80. Deploy run #301 failed: not a delivery.
+PR #812 merged (the chantier #620's branch; #790's is no chantier's),
+deploys #300 and #302. Deploy run #301 failed: not a delivery.
 """
 
 from __future__ import annotations
@@ -14,27 +12,16 @@ from typing import Any
 from tests.tracerworks.fakes import FakeRunner
 
 REPO = "owner/repo"
-MERGED_FIELDS = "number,title,mergedAt,url"
-
-RELAUNCHER_LOG = """--- 2026-09-20T03:00:00+00:00
-#605 Spec — Plus ancienne — ticket de tête #606 — t
-worker-605 lancé (claude)
---- 2026-09-26T03:00:00+00:00
-tracerworks: refusé — pas de nouveau worker : runner occupé
---- 2026-09-26T03:05:00+00:00
-#620 Spec — Urgente — head ticket #621 — t
-worker-620 launched (claude)
-#999 kept — worker-999 launched (claude) is quoted here, not a launch
-"""
-# 605 is a journal of before #850, in French; 620 one of after: both are launches
+MERGED_FIELDS = "number,title,mergedAt,url,headRefName"
 
 
-def merged(n: int, at: str) -> dict[str, Any]:
+def merged(n: int, at: str, branch: str = "") -> dict[str, Any]:
     return {
         "number": n,
         "title": f"PR {n}",
         "mergedAt": at,
         "url": f"https://github.com/{REPO}/pull/{n}",
+        "headRefName": branch,
     }
 
 
@@ -65,7 +52,10 @@ def history_world(fake: FakeRunner) -> FakeRunner:
         "--json",
         MERGED_FIELDS,
         stdout=json.dumps(
-            [merged(812, "2026-09-26T06:00:00Z"), merged(790, "2026-09-23T10:00:00Z")]
+            [
+                merged(812, "2026-09-26T06:00:00Z", "agent/620-urgente"),
+                merged(790, "2026-09-23T10:00:00Z", "fix-typo"),
+            ]
         ),
     )
     fake.answer(
@@ -82,5 +72,4 @@ def history_world(fake: FakeRunner) -> FakeRunner:
             }
         ),
     )
-    # The failed runs are in the dated list of `control_world` (#825).
     return fake

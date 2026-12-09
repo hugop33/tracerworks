@@ -1,0 +1,71 @@
+# An example machine file for tracerworks: one machine, several projects.
+# It says once what the projects share, and lists them, each by a slug and
+# its own project file — that file without the sections and keys below.
+#
+#   tracerworks --config ~/.config/tracerworks/machine.toml status
+#
+# A file is a machine's when it lists [[project]]; without one, a project
+# file alone works as it always did. The load refuses two projects sharing a
+# tmux session, a worktree root, a cache, a repository, or whose workers'
+# scopes (scope_prefix + window_prefix) begin one another.
+
+# Each project: a slug (lowercase letters, digits, dashes) — a spec is then
+# `<slug>#<n>` — and its project file, as `self-update` installs it from its
+# own repository (the first time, point at your clone's file instead).
+[[project]]
+slug = "shop"
+file = "~/.local/share/tracerworks/current/projects/shop/tracerworks.toml"
+
+[[project]]
+slug = "blog"
+file = "~/.local/share/tracerworks/current/projects/blog/tracerworks.toml"
+
+[workers]
+# At most this many specs in flight on the machine, every project's; a
+# project file's own `in_flight` bounds that project alone, under this.
+in_flight = 4
+operator = "you"
+systemd_slice = "agents.slice"
+memory_max = 3
+test_max_minutes = 30
+# The workers' one GitHub token: fine-grained, on every repository served.
+github_token_file = "~/.config/tracerworks/worker-github.token"
+stripped_env = ["SESSION_GUARD_REPAIR"]
+
+# The tool, installed once: from its own clone, else from the first project's
+# repository.
+[install]
+tool_repo_dir = "~/tracerworks-src"
+source_dir = "src/tracerworks"
+
+# Every path but each project's cache_dir, which its project file keeps.
+[paths]
+state_file = "~/.config/tracerworks/state.yaml"
+install_dir = "~/.local/share/tracerworks"
+bin_dir = "~/.local/bin"
+relauncher_log = "~/tracerworks-next.log"
+relauncher_timer = "tracerworks-next.timer"
+
+# One dashboard for the machine: each project under its pill.
+[serve]
+host = "127.0.0.1"
+port = 8787
+secret_file = "~/.config/tracerworks/dashboard.secret"
+service = "tracerworks-serve"
+
+[quotas]
+claude_file = "~/.cache/tracerworks/claude-quota.json"
+claude_statusline = false
+# Read once a month's reading per owner account of the repositories.
+billing_token_file = "~/.config/tracerworks/github-billing.token"
+actions_included_minutes = 2000
+
+# One history base: each row of a project carries its repository.
+[history]
+db = "~/.local/share/tracerworks/db/factory.sqlite3"
+health_log = "~/machine-health.log"
+backup_dir = "~/.local/share/tracerworks/db/backups"
+
+[alerts]
+telegram_chat_id = "0"
+telegram_token_file = "~/.config/tracerworks/telegram.token"

@@ -1,0 +1,13 @@
+/* THE KIT'S SHEET (spec tracerworks-dev#123): the global CSS of the kit's
+   Studio, copied as is under `vendor/supabase` (its three import paths
+   adapted, `vendor/supabase/VENDOR.md`), compiled by Tailwind. Its dark theme
+   holds for the whole app — `class="dark"` on `<html>`, `index.html` — so a
+   menu, a list or a side panel the kit opens in a portal under `<body>` is
+   themed like the page: no scoping, no layer. */
+@import "../../vendor/supabase/apps/studio/styles/globals.css";
+
+/* Then our one departure, and nothing else. */
+@import "./ecarts.css";
+
+/* The app's screens, whose classes are the kit's. */
+@source "../";

@@ -83,17 +83,22 @@ def test_a_stranger_s_blocker_lines_are_not_read_but_its_issue_still_holds_back(
     None
 ):
     """A stranger cannot reorder a chantier through its own « Blocked by »;
-    a trusted ticket that names a stranger's open issue waits for it."""
+    a trusted ticket that names a stranger's open issue waits for it — and
+    holds its whole spec (spec tracerworks-dev#75); closed, it frees."""
     items = [
         gh_issue(820, "Spec", "…"),
         gh_issue(821, "ticket 1", "Parent : #820. Blocked by: #829"),
         gh_issue(822, "ticket 2", "Parent : #820."),
         gh_issue(829, "issue étrangère", "Blocked by: #822", author="stranger"),
     ]
-    candidate, _ = choose(
+    candidate, skipped = choose(
         issues(*items), QUEUE, no_worker, never_blocked, trusted=trusted
     )
-    assert candidate is not None and candidate.head.number == 822
+    assert candidate is None and "#820: its ticket #821 waits for #829" in skipped
+    candidate, _ = choose(
+        issues(*items[:3]), QUEUE, no_worker, never_blocked, trusted=trusted
+    )
+    assert candidate is not None and candidate.head.number == 821
 
 
 def test_a_native_dependency_blocks_whoever_made_it() -> None:

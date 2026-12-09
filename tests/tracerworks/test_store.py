@@ -27,6 +27,7 @@ def test_a_new_base_is_created_private_at_the_current_schema(tmp_path: Path) -> 
             "chantier",
             "needs_human",
             "backfill",
+            "setting_change",
         } <= set(store.tables(db))
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
@@ -228,4 +229,107 @@ def test_migration_29_keeps_the_machine_reruns_and_lets_the_queue_say_flaky(
             db.execute(
                 "INSERT INTO machine_rerun (project, pull, head, at, by)"
                 " VALUES ('o/r', 7, 'z', 5, 'x')"
+            )
+
+
+def test_migration_33_gives_the_backfills_and_oom_kills_the_base_s_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec tracerworks-dev#3: on a machine of several projects, a backfill
+    is a project's — the second project's would read the first one's as
+    done —, and a kill in a worker's scope its project's."""
+    path = tmp_path / "factory.sqlite3"
+    with closing(at_version(path, 32, monkeypatch)) as db:
+        store.insert(
+            db, "entry", [{"project": "owner/repo", "spec": 12, "entered_at": 1}]
+        )
+        for name in ("ci", "health_log"):
+            store.insert(db, "backfill", [{"name": name, "done_at": 1, "rows": 2}])
+        store.insert(
+            db,
+            "oom_kill",
+            [
+                {"at": 5, "unit": "tracerworks-worker-12-17.scope"},
+                {"at": 6, "unit": "actions-runner-vps-1.service"},
+                {"at": 7, "unit": "docker-3f2a.scope"},
+            ],
+        )
+    with closing(store.connect(path)) as db:
+        assert store.version(db) == store.SCHEMA_VERSION >= 33
+        assert db.execute(
+            "SELECT project, name, rows FROM backfill ORDER BY name"
+        ).fetchall() == [("owner/repo", "ci", 2), ("owner/repo", "health_log", 2)]
+        assert db.execute(
+            "SELECT unit, project FROM oom_kill ORDER BY at"
+        ).fetchall() == [
+            ("tracerworks-worker-12-17.scope", "owner/repo"),
+            ("actions-runner-vps-1.service", None),
+            ("docker-3f2a.scope", None),  # no worker's: the machine's
+        ]
+
+
+def test_migration_33_with_no_project_known_backfills_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "factory.sqlite3"
+    with closing(at_version(path, 32, monkeypatch)) as db:
+        store.insert(db, "backfill", [{"name": "ci", "done_at": 1, "rows": 2}])
+        for project in ("owner/repo", "other/repo"):
+            store.insert(
+                db, "entry", [{"project": project, "spec": 1, "entered_at": 1}]
+            )
+    with closing(store.connect(path)) as db:
+        assert db.execute("SELECT project, name FROM backfill").fetchall() == [
+            ("", "ci")
+        ]
+
+
+def test_migration_34_records_each_death_of_a_worker_s_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec tracerworks-dev#24: a base at 33 keeps its entries and gets
+    `session_death` — one row per death, its resume and its cause."""
+    path = tmp_path / "factory.sqlite3"
+    with closing(at_version(path, 33, monkeypatch)) as db:
+        store.insert(db, "entry", [{"project": "o/r", "spec": 1, "entered_at": 3}])
+    with closing(store.connect(path)) as db:
+        assert store.version(db) == store.SCHEMA_VERSION >= 34
+        assert db.execute("SELECT spec, entered_at FROM entry").fetchall() == [(1, 3)]
+        death = {"project": "o/r", "spec": 1, "died_at": 10, "cause": None}
+        assert store.insert(db, "session_death", [death]) == 1
+        assert store.insert(db, "session_death", [{**death, "cause": "x"}]) == 0
+        db.execute("UPDATE session_death SET resumed_at = 20")
+        assert store.insert(db, "session_death", [{**death, "died_at": 30}]) == 1
+        assert db.execute(
+            "SELECT died_at, resumed_at, cause FROM session_death ORDER BY died_at"
+        ).fetchall() == [(10, 20, None), (30, None, None)]
+
+
+def test_migration_42_records_the_settings_changed_in_the_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec tracerworks-dev#123, ticket #129: a base at 41 keeps its rows and
+    gets `setting_change` — when, who, the project (NULL: the machine's),
+    the key, its value before and after, and whether it went back to its
+    default."""
+    path = tmp_path / "factory.sqlite3"
+    with closing(at_version(path, 41, monkeypatch)) as db:
+        store.insert(db, "entry", [{"project": "o/r", "spec": 1, "entered_at": 3}])
+    with closing(store.connect(path)) as db:
+        assert store.version(db) == store.SCHEMA_VERSION >= 42
+        assert db.execute("SELECT spec FROM entry").fetchall() == [(1,)]
+        row = {
+            "at": 5,
+            "who": "operator",
+            "project": None,
+            "key": "max_workers",
+            "before": "2",
+            "after": "1",
+            "to_default": 0,
+        }
+        assert store.insert(db, "setting_change", [row]) == 1
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO setting_change (at, who, key, to_default)"
+                " VALUES (5, 'operator', 'max_workers', 2)"
             )

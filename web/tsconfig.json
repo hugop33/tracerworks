@@ -1,0 +1,38 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "jsx": "react-jsx",
+    "useDefineForClassFields": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    // What `serve` answers is read through types: a field renamed there is a
+    // red build here, never `undefined` on screen.
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    // The kit pulls in a large third-party type surface (radix, recharts):
+    // their declarations are not ours to fix.
+    "skipLibCheck": true,
+    "types": ["node", "vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "ui": ["./vendor/supabase/packages/ui/index.tsx"],
+      "ui-patterns/*": ["./vendor/supabase/packages/ui-patterns/src/*"],
+      "icons": ["./vendor/supabase/packages/icons/src/icons/index.ts"],
+      "common": ["./vendor/supabase/packages/common/index.tsx"]
+    }
+  },
+  "include": ["src", "vite.config.ts"],
+  // The kit is its own project, checked with its own settings
+  // (`tsconfig.kit.json`): its sources are read here through the declarations
+  // it builds, never re-checked under this project's stricter rules.
+  "references": [{ "path": "./tsconfig.kit.json" }]
+}

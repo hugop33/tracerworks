@@ -1,0 +1,146 @@
+/* OUR DEPARTURES FROM THE KIT (spec tracerworks-dev#123, then #147) — what
+   the app does otherwise than the kit, in this one sheet, loaded AFTER the
+   kit's (`kit.css`). Outside any `@layer`, it wins over the kit's rules.
+   The list, each said below where it is set:
+
+   1. OUR BLUE for the accent (#123) — primary buttons, switches, focus.
+   2. THE OLD PAGE'S SURFACES AND TEXTS (#147, « terminal sobre », variant A):
+      its muted greys instead of the kit's near-white on black.
+   3. ONE MONOSPACE FONT EVERYWHERE, with figures of one width (#147): the
+      kit's font is proportional.
+   4. A SMALLER ROOT, the old page's sizes (#147: « trop zoomé »).
+   5. THE OLD PAGE'S STATE COLOURS for the marks of the board (#147,
+      03/12: « le même vert, le même rouge, le même jaune »): `term-*`, the
+      only colours a screen names besides the kit's tokens and our blue.
+
+   Everything else — buttons, controls, panels, menus, charts, the tiles of
+   metrics, the composition of a dashboard — is the kit's, themed. */
+
+/* 1. OUR BLUE (02/12: an earlier app's blue) instead of the kit's green, on its
+   dark theme. The kit's green for « all is well » (`--brand-*`) stays: a
+   state, not the accent. The hover is a shade of the same blue. */
+.dark,
+[data-theme='dark'] {
+  --primary: #3b62ce;
+  --primary-hover: color-mix(in oklab, #3b62ce 88%, black);
+  --primary-bright: #3b62ce;
+  --primary-bright-hover: #3b62ce;
+  --primary-solid: #3b62ce;
+  --primary-solid-hover: var(--primary-hover);
+  --primary-foreground: #ffffff;
+  --primary-solid-foreground: #ffffff;
+}
+
+/* 2. THE SURFACES AND THE TEXTS of the old page (`dashboard.html` before #143,
+   its `:root`): ground #121417, card #1a1d21, card 2 #21252a, line #2f343b,
+   text #d9dde3, dim #7d8590 — a softer contrast, read for hours. The kit
+   derives its other surfaces from these. */
+.dark,
+[data-theme='dark'] {
+  --background: #121417;
+  --card: #1a1d21;
+  --popover: #1d2025;
+  --secondary: #21252a;
+  --muted: #21252a;
+  --accent: #262a30;
+  --border: #2f343b;
+  --input: #363b43;
+  --foreground: #d9dde3;
+  --muted-foreground: #a9b1bb;
+  --tertiary-foreground: #7d8590;
+  --background-surface-100: #1a1d21;
+  --background-surface-200: #21252a;
+  --border-default: #2f343b;
+  --border-strong: #363b43;
+}
+
+/* 3. ONE MONOSPACE FONT, figures of one width: ids, durations and counts line
+   up (the old page's `--mono`). Variant B — proportional titles — was set
+   aside by the operator (03/12). */
+.dark,
+[data-theme='dark'] {
+  --term-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "JetBrains Mono", Consolas, monospace;
+}
+.dark body,
+.dark body * {
+  font-family: var(--term-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 4. THE OLD PAGE'S SIZES: its base 12.5px/1.45, a root of 13 px for what the
+   kit sizes in `rem` (the aperçu of 03/12, « nickel »). */
+html {
+  font-size: 13px;
+}
+.dark body {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+/* The floor of a text, 11 px (03/12: « on peut écrire petit, mais il y a une taille
+   limite »): the kit sizes its small texts in rem, which our 13 px root shrank — its `text-xs`
+   to 9.75 px (a gauge's detail, a panel's jobs, a table's heads), its `text-sm` to 10.6 px —
+   so both are set in pixels; a chart's ticks and labels, and the kit's own 9 and 10 px (a badge, a
+   chart's dates) are lifted to it. */
+:root {
+  --text-xs: 11px;
+  --text-sm: 12px;
+}
+.recharts-text,
+.text-\[9px\],
+.text-\[10px\] {
+  font-size: 11px;
+}
+
+/* 5. THE OLD PAGE'S STATE COLOURS, by name (`text-term-green`,
+   `border-term-violet`…): no screen writes a hex (`blue.test.ts`). */
+@theme {
+  --color-term-blue: #5b9cf5; /* an issue's or a PR's number, a link */
+  --color-term-green: #7cc47f; /* in prod, done, the ticket worked on */
+  --color-term-green2: #5b8f5e; /* a CI job passed, a card at work */
+  --color-term-yellow: #e2b85c; /* EVERYTHING RUNNING: a job, a runner, a run, a chrono; a wait, a warning */
+  --color-term-red: #e5696b; /* a job failed, blocked, « Needs you » */
+  --color-term-violet: #b48cf2; /* a card waiting for the operator */
+  --color-term-grey: #6e7681; /* a hint, a time */
+  --color-term-idle: #3a4049; /* a CI dot waiting or cancelled, a card's hover */
+  --color-term-tk: #262a30; /* a ticket's block */
+  --color-term-tk-on: #1c2a1f; /* the ticket worked on */
+  --color-term-rule: #1d2126; /* the line between two rows of Delivered */
+  --color-term-row: #23272d; /* the line between two rows of Waiting on GitHub (`.ghrow`) */
+  --color-term-card2: #21252a;
+}
+
+/* The page never bounces (the old page, 16/10). */
+html {
+  overscroll-behavior: none;
+}
+
+/* 6. THE BOARD ON A COMPUTER (spec tracerworks-dev#147, 03/12): the page never moves, only the
+   columns scroll — a column's end never drags the page; their scrollbars take no room (the card and
+   the column's rule share their edges); a list that goes on fades at that edge. */
+html[data-board-fit],
+html[data-board-fit] body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+[data-scroll] {
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+[data-scroll]::-webkit-scrollbar {
+  display: none;
+}
+[data-scroll][data-more-b]:not([data-more-t]) {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent);
+}
+[data-scroll][data-more-t]:not([data-more-b]) {
+  mask-image: linear-gradient(to top, #000 calc(100% - 48px), transparent);
+}
+[data-scroll][data-more-t][data-more-b] {
+  mask-image: linear-gradient(to bottom, transparent, #000 48px, #000 calc(100% - 48px), transparent);
+}
+
+/* 7. WHAT CAN BE CLICKED SHOWS THE HAND (03/12: a runner did not look clickable): Tailwind's
+   base leaves a button the arrow; every enabled button, a link and a role="button" take the pointer. */
+:is(button, [role="button"], a[href], summary):not(:disabled, [aria-disabled="true"]) {
+  cursor: pointer;
+}

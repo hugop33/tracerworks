@@ -48,6 +48,7 @@ class Overlap:
         *,
         cwd: Path | None = None,
         stdin: bytes | None = None,
+        timeout: float | None = None,
     ) -> Result:
         program = argv[0]
         with self._lock:
@@ -82,7 +83,11 @@ def test_serve_runs_one_gh_at_a_time_and_the_rest_freely() -> None:
 
 def test_the_gate_hands_back_what_the_runner_said() -> None:
     def runner(
-        argv: Sequence[str], *, cwd: Path | None = None, stdin: bytes | None = None
+        argv: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        stdin: bytes | None = None,
+        timeout: float | None = None,
     ) -> Result:
         return Result(3, f"{argv[1]} {cwd} {stdin!r}", "err")
 

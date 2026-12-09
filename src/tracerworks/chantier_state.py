@@ -102,6 +102,11 @@ class Facts:
     asking_kind: str | None = None  # permission, question, login, limit
     parked_pull: int | None = None  # its session closed while its CI runs
     set_aside_for: int | None = None  # 0: by the operator
+    #: set aside until `set_aside_for` merges (spec tracerworks-dev#75):
+    #: « #2861 waits for #2858 (#2857) »
+    set_aside_waits: str | None = None
+    #: set aside by a lowered sessions limit (spec tracerworks-dev#154)
+    set_aside_why: str | None = None
     pull: int | None = None
     ci_underway: bool = False
     queue_state: str | None = None  # its pull request's stay: waiting, testing
@@ -111,6 +116,17 @@ class Facts:
     ci_red: bool = False  # its pull request's CI failed (#1730)
     conflicting: bool = False  # its pull request in conflict with the base (#2137)
     pending: str | None = None  # at rest, a text left in its field (#2003)
+    #: its session died in development, no one stopped it (spec
+    #: tracerworks-dev#24): its entry and worktree, no window, no row
+    session_ended: bool = False
+    #: and again within hours of its resume (#26): not resumed by itself
+    session_ended_twice: bool = False
+    #: its pull request held out of the merge queue by the lock (spec
+    #: tracerworks-dev#59): the open pull request it waits for
+    held_for: int | None = None
+    #: parked on a red it was told twice (spec tracerworks-dev#91): nobody
+    #: will resume it — the spec `tracerworks start` must start again
+    start_again: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +154,20 @@ def excerpt(text: str) -> str:
 #: the rule of a chantier parked on a red (#1730): `status` reads it back
 #: (#2175) and the parked-red alert waits on it
 CAUSE_PARKED_RED = "parked: red"
+#: the rule of a chantier parked on a red its resumes left unanswered (spec
+#: tracerworks-dev#91): it waits for someone
+CAUSE_PARKED_EXHAUSTED = "parked: resumes exhausted"
+#: the rules of a chantier parked on a red, its pull request red
+RED_CAUSES = (CAUSE_PARKED_RED, CAUSE_PARKED_EXHAUSTED)
+#: the rule of a chantier parked, its pull request held by the merge queue's
+#: lock (spec tracerworks-dev#59)
+CAUSE_HELD = "parked: held by the lock"
+#: the rule of a chantier whose session died (spec tracerworks-dev#24)
+CAUSE_SESSION_ENDED = "session ended"
+#: the rule of a chantier set aside until another merges (spec
+#: tracerworks-dev#75)
+CAUSE_SET_ASIDE_WAITS = "set aside: waits for a merge"
+CAUSE_SESSION_ENDED_TWICE = "session ended twice"
 
 
 def derive(facts: Facts) -> State:
@@ -161,21 +191,41 @@ def derive(facts: Facts) -> State:
     if f.needs_human is not None and halted:
         why = texts.WHY_NEEDS_HUMAN.format(issue=f.needs_human)
         return State(P.HUMAN, why, "human label")
+    if f.set_aside_for is not None and f.set_aside_waits is not None:
+        why = texts.WHY_SET_ASIDE_WAITS.format(
+            spec=f.set_aside_for, waits=f.set_aside_waits
+        )
+        return State(P.PARKED, why, CAUSE_SET_ASIDE_WAITS)
     if f.set_aside_for is not None:
         why = (
-            texts.WHY_SET_ASIDE_BY_HAND
+            texts.WHY_SET_ASIDE_LOWERED.format(why=f.set_aside_why)
+            if f.set_aside_for == 0 and f.set_aside_why
+            else texts.WHY_SET_ASIDE_BY_HAND
             if f.set_aside_for == 0
             else texts.WHY_SET_ASIDE_FOR.format(spec=f.set_aside_for)
         )
         return State(P.PARKED, why, "set aside")
+    if f.session_ended and f.session_ended_twice:
+        why = texts.WHY_SESSION_ENDED_TWICE
+        return State(P.PARKED, why, CAUSE_SESSION_ENDED_TWICE)
+    if f.session_ended:
+        return State(P.PARKED, texts.WHY_SESSION_ENDED, CAUSE_SESSION_ENDED)
     if f.parked_pull is not None and f.conflicting and not f.ci_underway:
         # no CI runs on a conflict: never « light check » (30/10, #2137)
         why = texts.WHY_PARKED_CONFLICT.format(pull=f.parked_pull)
         return State(P.PARKED, why, "parked: conflict")
+    if f.parked_pull is not None and f.ci_red and f.start_again is not None:
+        # told twice, never again (spec tracerworks-dev#91): its gesture
+        why = texts.WHY_PARKED_EXHAUSTED.format(pull=f.parked_pull, spec=f.start_again)
+        return State(P.PARKED, why, CAUSE_PARKED_EXHAUSTED)
     if f.parked_pull is not None and f.ci_red:
         # its CI red, no resume yet: a deadline runs (#1730)
         why = texts.WHY_PARKED_RED.format(pull=f.parked_pull)
         return State(P.PARKED, why, CAUSE_PARKED_RED)
+    if f.parked_pull is not None and f.held_for is not None:
+        # spec tracerworks-dev#59: it waits for a merge, never « light check »
+        why = texts.WHY_HELD.format(pull=f.held_for)
+        return State(P.PARKED, why, CAUSE_HELD)
     if f.parked_pull is not None:
         why = texts.WHY_PARKED_CI.format(pull=f.parked_pull)
         return State(P.LIGHT_CHECK, why, "parked during its CI")
@@ -204,14 +254,29 @@ def derive(facts: Facts) -> State:
     return State(P.QUEUED, None, "no worker")
 
 
+#: A pull request the queue merged, among its stays (`queue_states`).
+MERGED = "merged"
+
+
 def queue_states(queue: View | None) -> dict[int, str]:
-    """The merge queue's stays by pull request: testing, waiting."""
+    """The merge queue's stays by pull request: testing, waiting — and
+    merged, out of it, as soon as the base says it (spec
+    tracerworks-dev#81)."""
     if queue is None:
         return {}
-    stays = {stay.pull: "waiting" for stay in queue.waiting}
+    stays = dict.fromkeys(queue.merged, MERGED)
+    stays |= {stay.pull: "waiting" for stay in queue.waiting}
     if queue.testing is not None:
         stays[queue.testing.pull] = "testing"
     return stays
+
+
+def held_states(queue: View | None) -> dict[int, int]:
+    """The pull requests the merge queue's lock holds (spec
+    tracerworks-dev#59): pull → the first open one it waits for."""
+    if queue is None:
+        return {}
+    return {pull: holders[0] for pull, holders in queue.held.items() if holders}
 
 
 def worker_facts(
@@ -225,12 +290,21 @@ def worker_facts(
     merged: int | None = None,
     ci_red: bool = False,
     conflicting: bool = False,
+    held: Mapping[int, int] | None = None,
+    exhausted: bool = False,
 ) -> Facts:
-    """The facts `status` and the snapshot share; the CI, its conflict, the
-    human label and a merge, only the snapshot reads them."""
+    """The facts `status` and the snapshot share — the merge queue's lock
+    and its merges too, read in the base; the CI, its conflict, the human
+    label and a merge outside the queue, only the snapshot reads them.
+    `exhausted`: its parked resumes exhausted (spec tracerworks-dev#91)."""
     record = parked.get(worker.spec) if worker.window is None else None
     aside = shop.set_aside.get(worker.spec) if shop is not None else None
     pull = pull if pull is not None else (record.pull if record else None)
+    stay = queue.get(pull) if pull is not None else None
+    if stay == MERGED:
+        # delivered at once (spec tracerworks-dev#81): the queue merged it,
+        # never « light check » while GitHub still lists it open
+        merged, stay = pull, None
     has_worker = worker.window is not None or worker.worktree is not None
     return Facts(
         worker=worker.state if has_worker else None,
@@ -238,15 +312,21 @@ def worker_facts(
         asking_kind=worker.asking_kind,
         parked_pull=record.pull if record else None,
         set_aside_for=(aside.for_spec or 0) if aside is not None else None,
+        set_aside_waits=aside.waits() if aside and aside.waits_merge else None,
+        set_aside_why=aside.why if aside is not None else None,
         pull=pull,
         ci_underway=ci_underway,
-        queue_state=queue.get(pull) if pull is not None else None,
+        queue_state=stay,
         needs_human=needs_human,
         merged=merged,
         waits_for_memory=worker.waits_for_memory,
         ci_red=ci_red,
         conflicting=conflicting,
         pending=worker.pending,
+        session_ended=shop is not None and worker.spec in shop.ended,
+        session_ended_twice=shop is not None and worker.spec in shop.twice,
+        held_for=(held or {}).get(pull) if pull is not None else None,
+        start_again=worker.spec if exhausted and record else None,
     )
 
 
@@ -300,15 +380,17 @@ def current(db: sqlite3.Connection, project: str, spec: int) -> Step | None:
     return None if row is None else _step(row)
 
 
-def parked_red(db: sqlite3.Connection, project: str, specs: Iterable[int]) -> set[int]:
-    """The chantiers `serve` last read parked on a red (#2175): `status`
+def parked_red(
+    db: sqlite3.Connection, project: str, specs: Iterable[int]
+) -> dict[int, str]:
+    """The chantiers `serve` last read parked on a red (#2175), by its rule
+    — its resumes exhausted or not (spec tracerworks-dev#91): `status`
     calls no GitHub, and its parked chantiers said « light check » with
     their pull request red (31/10, #2131, for 4 h 30)."""
     return {
-        spec
+        spec: step.cause
         for spec in specs
-        if (step := current(db, project, spec)) is not None
-        and step.cause == CAUSE_PARKED_RED
+        if (step := current(db, project, spec)) is not None and step.cause in RED_CAUSES
     }
 
 

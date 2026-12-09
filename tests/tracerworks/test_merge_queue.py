@@ -15,8 +15,6 @@ import pytest
 
 from tests.tracerworks.fakes import (
     FIXTURES,
-    PACKAGE,
-    FakeRunner,
     recorded_settings,
     with_root,
 )
@@ -25,6 +23,7 @@ from tests.tracerworks.queue_world import (
     COLORED_TEST_RED,
     DOCS,
     GREEN,
+    LIGHT,
     MACHINE_RED,
     RED,
     RUNNING,
@@ -37,8 +36,9 @@ from tests.tracerworks.queue_world import (
 )
 from tests.tracerworks.test_clean import clean_world, cleaned
 from tests.tracerworks.test_clean import transcripts as transcripts  # the fixture
+from tests.tracerworks.test_flaky_titles import SPACED
 from tracerworks import low_memory, machine_red, merge_queue, store
-from tracerworks.merge_queue import GitHub, advance, view
+from tracerworks.merge_queue import GitHub, Pull, advance, view
 from tracerworks.process import CommandError, run_process
 from tracerworks.settings import Settings
 
@@ -245,6 +245,383 @@ def test_a_push_straight_to_the_base_is_code(hub: Hub, tmp_path: Path) -> None:
     assert moves(hub, "update") == [("update", 7, "m1")]
 
 
+# --- the base moved by light pull requests: the light lane rechecks (#69) --- #
+
+#: The heavy jobs of #2848's project, as its CI names them (spec tracerworks-dev#69).
+HEAVY = ("compose (", "migrations (", "integration", "browser")
+
+
+def light_step(hub: Hub, tmp_path: Path, heavy: tuple[str, ...] = HEAVY) -> list[str]:
+    """A pass with the project's heavy checks."""
+    settings = settings_of(tmp_path)
+    settings = dataclasses.replace(
+        settings,
+        merge_queue=dataclasses.replace(settings.merge_queue, heavy_checks=heavy),
+    )
+    hub.clock += 30
+    return advance(GitHub(wire(hub), settings), settings, hub.clock)
+
+
+def lu(hub: Hub) -> list[Move]:
+    """The labels and the updates, in order."""
+    return [m for m in hub.moves if m[0] in ("label", "update")]
+
+
+def run_of_head(hub: Hub, sha: str) -> int:
+    return int(hub.runs[sha][-1]["databaseId"])
+
+
+def green_in_test_main_moved_light(
+    hub: Hub, tmp_path: Path, rollup: list[Check] = LIGHT
+) -> int:
+    """The 01/12 (#2848): #7's full suite runs on the base; #3 — one
+    line of `tracerworks.toml`, its CI skipped every heavy job — merges
+    meanwhile; #7's suite ends green. The full suite's run."""
+    hub.open(7, GREEN)
+    light_step(hub, tmp_path)  # up to date: its head run rerun
+    hub.push_to_main("m1", merging=3)
+    hub.rollups[3] = rollup
+    hub.finish("h7")
+    return run_of_head(hub, "h7")
+
+
+def test_a_base_moved_by_a_light_pull_request_is_rechecked_by_the_light_lane(
+    hub: Hub, tmp_path: Path
+) -> None:
+    full = green_in_test_main_moved_light(hub, tmp_path)
+    said = light_step(hub, tmp_path)
+    # the label off BEFORE the update: the CI reads a light lane
+    assert lu(hub)[-2:] == [("label", 7, False), ("update", 7, "m1")]
+    assert "merge-queue-testing" not in hub.pulls[7].labels
+    assert moves(hub, "merge") == []
+    assert any(
+        "#7 rechecked by the light lane — the base moved by light pull requests (#3)"
+        in line
+        for line in said
+    )
+    comment = moves(hub, "comment")[-1]
+    assert comment[1] == 7 and "re-vérifiée par la voie légère" in str(comment[2])
+    assert "#3" in str(comment[2])
+    light_step(hub, tmp_path)  # the update pushed: the light lane runs
+    found = view(settings_of(tmp_path))
+    assert found.testing is not None and found.testing.pull == 7, "still at the head"
+    assert found.testing.light_by == "3"
+    assert "merge-queue-testing" not in hub.pulls[7].labels
+    assert moves(hub, "merge") == [] and moves(hub, "rerun") == [("rerun", 7, "h7")]
+    hub.finish("h7+m1")
+    said = light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, "h7+m1")]
+    assert [m for m in hub.moves if m[0] == "label"] == [
+        ("label", 7, True),
+        ("label", 7, False),
+    ], "never a second full suite"
+    status = hub.statuses[-1]
+    light = run_of_head(hub, "h7+m1")
+    assert f"run {full}" in status["description"]
+    assert f"run {light}" in status["description"]
+    assert len(status["description"]) <= 140, "GitHub's limit"
+    assert status["target_url"].endswith(f"/runs/{light}")
+    last = view(settings_of(tmp_path)).last_out
+    assert last is not None and (last.pull, last.outcome) == (7, "merged")
+    assert any("light lane green" in line for line in said)
+
+
+def test_without_heavy_checks_a_light_pull_request_is_code(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """The project names no heavy job: the queue of today, exactly."""
+    green_in_test_main_moved_light(hub, tmp_path)
+    said = light_step(hub, tmp_path, heavy=())
+    assert hub.moves[-1] == ("update", 7, "m1")
+    assert "merge-queue-testing" in hub.pulls[7].labels
+    assert any("moved by code" in line for line in said)
+
+
+@pytest.mark.parametrize(
+    "rollup",
+    [
+        [check("checks (lint, types, unit tests)"), check("integration")],
+        [
+            check("checks (lint, types, unit tests)", run=1),
+            check("integration", "SKIPPED", run=1),
+            check("checks (lint, types, unit tests)", run=2),
+            check("integration", run=2),
+        ],
+        [check("changes"), check("checks (lint, types, unit tests)")],
+    ],
+    ids=["heavy ran", "skipped by an earlier run (#1924)", "no heavy check"],
+)
+def test_a_heavy_or_unreadable_merge_runs_the_full_suite(
+    hub: Hub, tmp_path: Path, rollup: list[Check]
+) -> None:
+    green_in_test_main_moved_light(hub, tmp_path, rollup)
+    said = light_step(hub, tmp_path)
+    assert hub.moves[-1] == ("update", 7, "m1")
+    assert "merge-queue-testing" in hub.pulls[7].labels
+    assert any("moved by code" in line for line in said)
+
+
+def test_a_light_and_a_documentation_merge_together_are_light(
+    hub: Hub, tmp_path: Path
+) -> None:
+    green_in_test_main_moved_light(hub, tmp_path)
+    hub.push_to_main("m2", merging=4)
+    hub.rollups[4] = DOCS
+    said = light_step(hub, tmp_path)
+    assert lu(hub)[-2:] == [("label", 7, False), ("update", 7, "m2")]
+    assert any("light pull requests (#3, #4)" in line for line in said)
+
+
+def test_documentation_alone_still_merges_without_a_new_test(
+    hub: Hub, tmp_path: Path
+) -> None:
+    green_in_test_main_moved_light(hub, tmp_path, DOCS)
+    light_step(hub, tmp_path)
+    assert moves(hub, "update") == []
+    assert moves(hub, "merge") == [("merge", 7, "h7")]
+
+
+def in_light_recheck(hub: Hub, tmp_path: Path) -> str:
+    """#7 rechecked by the light lane on `m1`, its run going: its head."""
+    green_in_test_main_moved_light(hub, tmp_path)
+    light_step(hub, tmp_path)  # label off, updated
+    light_step(hub, tmp_path)  # the update pushed
+    return hub.pulls[7].head
+
+
+def test_a_second_light_merge_is_judged_from_the_proved_base(
+    hub: Hub, tmp_path: Path
+) -> None:
+    head = in_light_recheck(hub, tmp_path)
+    full = run_of_head(hub, "h7")
+    hub.push_to_main("m2", merging=4)
+    hub.rollups[4] = LIGHT
+    hub.finish(head)
+    said = light_step(hub, tmp_path)
+    assert lu(hub)[-3:] == [
+        ("label", 7, False),
+        ("update", 7, "m1"),
+        ("update", 7, "m2"),
+    ]
+    assert "merge-queue-testing" not in hub.pulls[7].labels, "still the light lane"
+    assert any("light pull requests (#3, #4)" in line for line in said)
+    light_step(hub, tmp_path)
+    hub.finish(hub.pulls[7].head)
+    light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, "h7+m1+m2")]
+    assert f"run {full}" in hub.statuses[-1]["description"], "the suite that proved it"
+
+
+def test_a_heavy_merge_during_the_light_recheck_brings_the_full_suite_back(
+    hub: Hub, tmp_path: Path
+) -> None:
+    head = in_light_recheck(hub, tmp_path)
+    hub.push_to_main("m2", merging=4)
+    hub.rollups[4] = GREEN  # code
+    hub.finish(head)
+    said = light_step(hub, tmp_path)
+    # the label back on BEFORE the update: the CI runs everything
+    assert hub.moves[-2:] == [("label", 7, True), ("update", 7, "m2")]
+    assert any("moved by code" in line for line in said)
+    light_step(hub, tmp_path)
+    found = view(settings_of(tmp_path))
+    assert found.testing is not None and found.testing.light_by is None
+    hub.finish(hub.pulls[7].head)
+    light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, "h7+m1+m2")]
+    assert hub.statuses[-1]["description"] == "Full suite green on the base at m2"
+
+
+def test_documentation_during_the_light_recheck_merges_after_its_green(
+    hub: Hub, tmp_path: Path
+) -> None:
+    head = in_light_recheck(hub, tmp_path)
+    hub.push_to_main("m2", merging=4)
+    hub.rollups[4] = DOCS
+    hub.finish(head)
+    light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, head)]
+    assert len(moves(hub, "update")) == 1
+
+
+def test_a_light_recheck_s_test_red_goes_to_the_worker(
+    hub: Hub, tmp_path: Path
+) -> None:
+    head = in_light_recheck(hub, tmp_path)
+    hub.finish(head, "failure")  # a failed test in its log
+    said = light_step(hub, tmp_path)
+    assert moves(hub, "rerun-failed") == [] and moves(hub, "merge") == []
+    assert [m for m in hub.moves if m[0] == "label"][-1] == ("label", 7, False)
+    assert len([m for m in hub.moves if m[0] == "label"]) == 2, "never taken off twice"
+    last = view(settings_of(tmp_path)).last_out
+    assert last is not None and (last.pull, last.outcome) == (7, "sent_back")
+    assert last.reason is not None
+    assert last.reason.startswith("the light recheck is red: integration (1/2)")
+    assert any("#7 left" in line for line in said)
+    note = merge_queue.resume_note(settings_of(tmp_path), 7)
+    assert "sortie de la file de fusion" in note
+
+
+def test_a_light_recheck_s_machine_red_is_rerun_once(hub: Hub, tmp_path: Path) -> None:
+    head = in_light_recheck(hub, tmp_path)
+    hub.finish(head, "failure", log=MACHINE_RED)
+    said = light_step(hub, tmp_path)
+    assert moves(hub, "rerun-failed") == [("rerun-failed", 7, head)]
+    assert any("machine" in line and "rerun once" in line for line in said)
+    assert merge_queue.in_test(settings_of(tmp_path), 7)
+    hub.finish(head)
+    light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, head)]
+
+
+def test_a_conflict_at_the_light_update_leaves_with_nothing_pushed(
+    hub: Hub, tmp_path: Path
+) -> None:
+    green_in_test_main_moved_light(hub, tmp_path)
+    hub.pulls[7].conflict_on_update = True
+    hub.pulls[7].stale_mergeable = True
+    light_step(hub, tmp_path)
+    assert ("update-refused", 7) in hub.moves
+    assert [m for m in hub.moves if m[0] == "label"] == [
+        ("label", 7, True),
+        ("label", 7, False),
+    ]
+    last = view(settings_of(tmp_path)).last_out
+    assert last is not None and last.reason == "a conflict with the base branch"
+
+
+def test_a_push_during_the_light_recheck_is_tested_by_the_full_suite(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """The full suite proved the head before; a commit of the worker's
+    since is proven by no one: its run is replaced by the full suite."""
+    in_light_recheck(hub, tmp_path)
+    hub.push(7, "h7-fix")  # its light lane starts
+    said = light_step(hub, tmp_path)
+    assert hub.moves[-2:] == [("label", 7, True), ("cancel", 7, "h7-fix")]
+    assert any("a push during its light recheck" in line for line in said)
+    light_step(hub, tmp_path)  # the cancel over: the same run, under the label
+    assert hub.moves[-1] == ("rerun", 7, "h7-fix")
+    hub.finish("h7-fix")
+    light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, "h7-fix")]
+    assert hub.statuses[-1]["description"].startswith("Full suite green")
+
+
+def test_the_light_recheck_s_lane_is_never_replaced_nor_cancelled(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """Never an earlier head's green (#1844), never the cancel of the runs
+    of those waiting (#2109): its light lane runs to its end."""
+    head = in_light_recheck(hub, tmp_path)
+    hub.open(8, GREEN, on="m1")
+    for _ in range(3):
+        said = light_step(hub, tmp_path)
+    assert any("#7 in test" in line for line in said)
+    assert moves(hub, "merge") == [] and moves(hub, "cancel") == []
+    assert moves(hub, "force-cancel") == []
+    found = view(settings_of(tmp_path))
+    assert found.testing is not None and found.testing.pull == 7
+    assert [s.pull for s in found.waiting] == [8], "nothing jumps the queue"
+    assert hub.runs[head][-1]["status"] == "in_progress"
+
+
+def test_a_waiting_pull_request_s_rerun_is_cancelled_during_the_light_recheck(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """The light recheck is a test (#2109): the reruns of those waiting are
+    cancelled, never its own lane."""
+    head = in_light_recheck(hub, tmp_path)
+    hub.open(8, GREEN, on="m1")
+    light_step(hub, tmp_path)  # #8 enters, waits
+    hub.rerun_by_hand(8)
+    light_step(hub, tmp_path)
+    assert moves(hub, "force-cancel") == [("force-cancel", 8, "h8")]
+    assert hub.runs[head][-1]["status"] == "in_progress"
+
+
+def test_the_night_never_stops_a_light_recheck(hub: Hub, tmp_path: Path) -> None:
+    """The night starts no full suite; a test going on goes on — its own
+    light lane's green merges, and the next one waits for the morning."""
+    head = in_light_recheck(hub, tmp_path)
+    hub.open(8, GREEN, on="m1")
+    light_step(hub, tmp_path)
+    hub.night = True
+    hub.finish(head)
+    said = light_step(hub, tmp_path)
+    assert moves(hub, "merge") == [("merge", 7, head)]
+    assert any("#8 waits — the night's suite is running" in line for line in said)
+    assert [m for m in hub.moves if m[0] == "label" and m[1] == 8] == []
+
+
+def test_status_and_the_card_say_the_light_recheck(hub: Hub, tmp_path: Path) -> None:
+    green_in_test_main_moved_light(hub, tmp_path)
+    hub.push_to_main("m2", merging=4)
+    hub.rollups[4] = LIGHT
+    light_step(hub, tmp_path)
+    found = view(settings_of(tmp_path))
+    lines = merge_queue.describe(found, hub.clock + 120)
+    assert any(
+        line.startswith("merge queue: #7 rechecked by the light lane since ")
+        and "the base moved by light pull requests (#3, #4)" in line
+        for line in lines
+    ), lines
+    shown = merge_queue.as_json(found)
+    assert shown is not None
+    full = f"https://github.com/owner/repo/actions/runs/{run_of_head(hub, 'h7')}"
+    assert shown["testing"]["light"] == {"by": [3, 4], "full_run": full}
+
+
+def test_the_other_guards_read_a_light_recheck_as_a_test(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """Without the testing label, the pull request is the queue's still:
+    neither its worker resumed, nor its run re-run outside the queue."""
+    in_light_recheck(hub, tmp_path)
+    settings = settings_of(tmp_path)
+    assert merge_queue.in_test(settings, 7) and merge_queue.holds(settings, 7)
+    assert merge_queue.testing_pulls(settings) == frozenset({7})
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["as-listed", "reversed"])
+def test_a_light_pull_request_is_read_from_its_latest_run(order: int) -> None:
+    def at(name: str, conclusion: str, run: int) -> Check:
+        return {
+            **check(name, conclusion, run=run),
+            "startedAt": f"2026-12-01T1{run}:00Z",
+        }
+
+    skipped = [at("integration (1/2)", "SKIPPED", 1), at("browser", "SKIPPED", 1)]
+    ran = [at("integration (1/2)", "SUCCESS", 2), at("browser", "SKIPPED", 2)]
+    assert merge_queue.ran_light(skipped, HEAVY)
+    assert not merge_queue.ran_light((skipped + ran)[::order], HEAVY), "#1924"
+    flipped = [{**c, "conclusion": "SUCCESS"} for c in skipped] + [
+        {**c, "conclusion": "SKIPPED"} for c in ran
+    ]
+    assert merge_queue.ran_light(flipped[::order], HEAVY), "code, then a light push"
+    assert not merge_queue.ran_light(skipped, ()), "no heavy check named: never"
+    assert not merge_queue.ran_light([at("checks", "SUCCESS", 1)], HEAVY)
+
+
+def test_heavy_checks_are_the_project_s_empty_by_default() -> None:
+    import tomllib
+
+    from tracerworks.settings import ConfigError, parse
+
+    shipped = FIXTURES / "project.toml"
+    raw = tomllib.loads(shipped.read_text())
+    raw["merge_queue"].pop("heavy_checks", None)
+    assert parse(raw, shipped, {}).merge_queue.heavy_checks == ()
+    raw["merge_queue"]["heavy_checks"] = ["integration", "browser"]
+    assert parse(raw, shipped, {}).merge_queue.heavy_checks == (
+        "integration",
+        "browser",
+    )
+    raw["merge_queue"]["heavy_checks"] = "integration"
+    with pytest.raises(ConfigError, match="heavy_checks must be a list of strings"):
+        parse(raw, shipped, {})
+
+
 # --- documentation only ------------------------------------------------------- #
 
 
@@ -379,6 +756,34 @@ def test_a_closed_pull_request_leaves(hub: Hub, tmp_path: Path) -> None:
     found = view(settings_of(tmp_path))
     assert found.waiting == []
     assert found.last_out is not None and found.last_out.outcome == "gone"
+
+
+def test_a_waiting_conflict_git_merged_keeps_its_place(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """Spec tracerworks-dev#95: #8 waits behind #7; GitHub says it in
+    conflict, and git merges it for tracerworks (`merged_first`): it neither
+    leaves nor enters — its new head's light lane decides."""
+    hub.open(7, GREEN)
+    hub.open(8, GREEN)
+    step(hub, tmp_path)
+    hub.pulls[8].conflict_on_update = True  # listed CONFLICTING
+    settings = settings_of(tmp_path)
+    hub.clock += 30
+    asked: list[int] = []
+
+    def merged_first(pull: Pull) -> bool:
+        asked.append(pull.number)
+        return True
+
+    gh = GitHub(wire(hub), settings)
+    said = advance(gh, settings, hub.clock, merged_first=merged_first)
+    found = view(settings_of(tmp_path))
+    assert [s.pull for s in found.waiting] == [8], said
+    assert found.last_out is None and asked == [8]
+    step(hub, tmp_path)  # not spared: the conflict of before
+    found = view(settings_of(tmp_path))
+    assert found.waiting == []
 
 
 def test_the_state_survives_a_restart(hub: Hub, tmp_path: Path) -> None:
@@ -832,12 +1237,6 @@ def test_a_migration_taken_twice_goes_back_to_its_worker_nothing_merged(
 # --- the workers go through the queue (#1716) -------------------------------- #
 
 
-def test_the_workshop_shows_the_queue_never_a_label_of_it() -> None:
-    page = (PACKAGE / "dashboard.html").read_text()
-    assert "MERGE QUEUE" in page  # the queue's state is shown
-    assert "merge-queue" not in page and "hors-file" not in page
-
-
 def test_no_run_on_its_head_skips_it_without_the_label(
     hub: Hub, tmp_path: Path
 ) -> None:
@@ -1051,10 +1450,10 @@ def reuse_step(
         repo_dir=repos.clone,
         merge_queue=dataclasses.replace(settings.merge_queue, reuse=reuse),
     )
-    fake = FakeRunner()
+    fake = wire(hub)  # its git, the real one, answers before the world's
     fake.on("git", prefix=True)(lambda argv, stdin: run_process(argv, stdin=stdin))
     hub.clock += 30
-    return advance(GitHub(wire(hub, fake), settings), settings, hub.clock)
+    return advance(GitHub(fake, settings), settings, hub.clock)
 
 
 def test_a_head_with_the_same_code_diff_enters_on_the_earlier_green(
@@ -1300,6 +1699,39 @@ def test_a_cancel_that_fails_is_said_and_tried_again(hub: Hub, tmp_path: Path) -
 
 
 # --- a full suite's red judged unrelated: back at the head (#2078) ------------ #
+
+
+def test_a_readmitted_pull_request_git_merged_never_starts_on_its_old_head(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """Spec tracerworks-dev#95: back at the head for a red judged unrelated,
+    then in conflict for GitHub and merged by git — its old head is no
+    longer the branch's: it waits, at the head, for its new light lane."""
+    tested = in_full_test(hub, tmp_path)
+    hub.open(8, GREEN, on=hub.main)
+    step(hub, tmp_path)  # #8 enters, waits
+    hub.finish(tested, "failure")
+    step(hub, tmp_path)  # #7 sent back, #8 in test
+    settings = settings_of(tmp_path)
+    merge_queue.readmit(GitHub(wire(hub), settings), settings, 7, tested, hub.clock)
+    hub.pulls[7].conflict_on_update = True  # GitHub says it in conflict
+    hub.finish(hub.pulls[8].head)
+    asked: list[int] = []
+
+    def merged_first(pull: Pull) -> bool:
+        asked.append(pull.number)
+        return True
+
+    hub.clock += 30
+    said = advance(  # #8 merged; #7 would be next
+        GitHub(wire(hub), settings), settings, hub.clock, merged_first=merged_first
+    )
+    assert ("merge", 8, hub.pulls[8].head) in hub.moves, said
+    assert asked == [7]
+    found = view(settings)
+    assert found.testing is None, said
+    assert [s.pull for s in found.waiting] == [7]
+    assert "merge-queue-testing" not in hub.pulls[7].labels
 
 
 def test_a_red_judged_unrelated_enters_again_first_and_is_tested_on_its_turn(
@@ -1607,6 +2039,21 @@ def test_an_open_bug_of_the_test_is_commented_never_doubled(
     assert number == 2125 and "#7" in body and "/actions/runs/" in body
 
 
+def test_98_s_test_with_a_space_comments_its_oldest_open_bug(
+    hub: Hub, tmp_path: Path
+) -> None:
+    """#98 (01/12): `[@a repeated]` cut into words was never found again;
+    each failure opened one more bug (#2591, then #2929)."""
+    hub.bugs[2929] = f"Flaky test in the merge queue: {SPACED}"
+    hub.bugs[2591] = f"Flaky test in the merge queue: {SPACED}"
+    tested = flaky_in_test(hub, tmp_path, red_log(SPACED))
+    flaky_step(hub, tmp_path)
+    hub.finish(tested)
+    flaky_step(hub, tmp_path)
+    assert moves(hub, "bug") == []
+    assert [number for _, number, _ in moves(hub, "bug-comment")] == [2591]
+
+
 def test_a_bug_github_refuses_never_holds_the_merge(hub: Hub, tmp_path: Path) -> None:
     tested = flaky_in_test(hub, tmp_path)
     flaky_step(hub, tmp_path)
@@ -1675,3 +2122,109 @@ def test_a_collection_error_is_never_rerun(hub: Hub, tmp_path: Path) -> None:
     flaky_in_test(hub, tmp_path, log)
     flaky_step(hub, tmp_path)
     assert moves(hub, "rerun-failed") == []
+
+
+# --- the queue's switches on the machine (spec tracerworks-dev#64) ------------ #
+
+
+def switched(settings: Settings, **values: object) -> None:
+    """The Settings tab's values for this project, in the state file."""
+    from tracerworks.state_file import assign_project, load, save
+
+    state = load(settings.state_file)
+    keys = {f"merge_queue.{key}": value for key, value in values.items()}
+    save(settings.state_file, assign_project(state, settings.slug, keys))
+
+
+def queue_pass(
+    hub: Hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    repos: Repos | None = None,
+    settings: Settings | None = None,
+) -> str:
+    """The queue's pass as `clean` runs it, through the command line: the
+    state file read; the open pull requests' and flaky bugs' care left out."""
+    import io
+
+    from tracerworks import cli
+    from tracerworks.cli import Env
+
+    settings = settings or settings_of(tmp_path)
+    fake = wire(hub)
+    if repos is not None:  # its git, the real one, answers before the world's
+        settings = dataclasses.replace(settings, repo_dir=repos.clone)
+        fake.on("git", prefix=True)(lambda argv, stdin: run_process(argv, stdin=stdin))
+    monkeypatch.setattr(cli, "_tend_open_pulls", lambda env, who=None: None)
+    monkeypatch.setattr(cli, "_tend_flaky_bugs", lambda env: None)
+    out = io.StringIO()
+    env = Env(settings, runner=fake, out=out, err=out, now=lambda: hub.clock)
+    hub.clock += 30
+    cli._advance_queue(env)
+    return out.getvalue()
+
+
+def test_reuse_switched_off_on_the_machine_waits_for_the_light_lane(
+    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repos, before, _ = reuse_world(hub, tmp_path)
+    switched(settings_of(tmp_path), reuse=False)
+    queue_pass(hub, tmp_path, monkeypatch, repos)
+    found = view(settings_of(tmp_path))
+    assert (found.testing, found.waiting) == (None, [])
+    assert hub.moves == []
+    switched(settings_of(tmp_path), reuse=None)  # « Default value »: the file's
+    said = queue_pass(hub, tmp_path, monkeypatch, repos)
+    assert f"merge queue: #7 entered on the light lane of {before[:8]}" in said
+
+
+def test_the_flaky_rerun_switched_on_the_machine_over_a_file_without_it(
+    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tested = flaky_in_test(hub, tmp_path)
+    switched(settings_of(tmp_path), flaky_max_tests=3)
+    said = queue_pass(hub, tmp_path, monkeypatch)
+    assert moves(hub, "rerun-failed") == [("rerun-failed", 7, tested)]
+    assert "rerun once: 1 flaky test(s)" in said
+
+
+def test_the_flaky_rerun_at_0_on_the_machine_reruns_no_red(
+    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = settings_of(tmp_path)
+    three = dataclasses.replace(settings.merge_queue, flaky_max_tests=3)
+    settings = dataclasses.replace(settings, merge_queue=three)
+    flaky_in_test(hub, tmp_path)
+    switched(settings, flaky_max_tests=0)
+    queue_pass(hub, tmp_path, monkeypatch, settings=settings)
+    assert moves(hub, "rerun-failed") == []
+    assert view(settings).testing is None, "its red sends it back"
+
+
+def test_a_state_file_unreadable_moves_no_queue(
+    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never a guess at what the operator set: said, and the queue waits."""
+    hub.open(7, GREEN)
+    settings = settings_of(tmp_path)
+    settings.state_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.state_file.write_text(f"merge_queue_reuse:\n  {settings.slug}: maybe\n")
+    said = queue_pass(hub, tmp_path, monkeypatch)
+    assert "expected true or false, got 'maybe'" in said
+    assert hub.moves == []
+
+
+def test_a_project_the_machine_does_not_serve_moves_the_queue_all_the_same(
+    hub: Hub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec tracerworks-dev#123 (P3): a project taken off by hand leaves its
+    lines in the state file — set aside, said once; the queue moves."""
+    tested = flaky_in_test(hub, tmp_path)
+    settings = settings_of(tmp_path)
+    settings.state_file.write_text(
+        f"merge_queue_flaky_max_tests:\n  gone: 0\n  {settings.slug}: 3\n"
+    )
+    said = queue_pass(hub, tmp_path, monkeypatch)
+    assert moves(hub, "rerun-failed") == [("rerun-failed", 7, tested)]
+    assert said.count("settings of 'gone', a project this machine does not serve") == 1
+    assert "settings of 'gone'" not in queue_pass(hub, tmp_path, monkeypatch)

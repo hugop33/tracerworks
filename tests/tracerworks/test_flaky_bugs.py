@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from tests.tracerworks.fakes import recorded_settings
+from tests.tracerworks.test_flaky_titles import SPACED
 from tests.tracerworks.test_quality import DOCS, HOUR, NOW, REPO, T, branch_files, run
 from tracerworks import store
 from tracerworks.flaky_bugs import (
@@ -24,7 +25,6 @@ from tracerworks.flaky_bugs import (
     Tracked,
     decide,
     tend,
-    title_names,
 )
 from tracerworks.process import CommandError
 from tracerworks.quality import Failure, flaky_failures
@@ -101,12 +101,6 @@ def test_fourteen_days_without_a_failure_close_it(quiet: int, closes: bool) -> N
     assert [(a.kind, a.issue, a.last) for a in actions] == (
         [("close", 42, last)] if closes else []
     )
-
-
-def test_a_title_names_a_test_by_its_id_or_its_function() -> None:
-    assert title_names(T, f"Flaky test: {T}")
-    assert title_names(T, "Flaky test in the merge queue: `test_the_file_moves`")
-    assert not title_names(T, "Flaky test in the merge queue: test_the_file_moves_on")
 
 
 # --- the base: which failure is recognised --------------------------------------------
@@ -279,3 +273,83 @@ def test_a_bug_closed_by_somebody_else_is_forgotten_not_closed_again(
     assert "closed by somebody else" in said and gh.comments == []
     with closing(store.connect(settings.history_db)) as db:
         assert db.execute("SELECT count(*) FROM flaky_bug").fetchone() == (0,)
+
+
+# --- one bug per test (tracerworks-dev#99, #98) ------------------------------------
+
+QUEUE_TITLE = f"Flaky test in the merge queue: {SPACED}"
+
+
+def failing_spaced(settings: Settings, *ats: float) -> None:
+    with closing(store.connect(settings.history_db)) as db:
+        for at in ats:
+            run_id = int(at)
+            run(db, "b1", f"s{run_id}", at, "failure", jobs={"browser": "failure"},
+                failed={"browser": [SPACED]}, run_id=run_id)  # fmt: skip
+            run(db, "b1", f"s{run_id}", at + 60, jobs={"browser": "success"},
+                run_id=run_id, attempt=2)  # fmt: skip
+
+
+def test_a_new_failure_of_98_s_test_comments_its_open_bug(settings: Settings) -> None:
+    gh = FakeIssues([(2591, QUEUE_TITLE), (2600, "Another bug")])
+    failing_spaced(settings, NOW - 3 * DAY, NOW - DAY)
+    said = tend(gh, settings, NOW, RULE)
+    assert gh.opened == [] and [n for n, _ in gh.comments] == [2591]
+    assert said == [f"flaky test {SPACED}: bug #2591 opened (2 times in 7 days)"]
+
+
+def test_three_open_bugs_of_one_test_close_onto_the_oldest_once(
+    settings: Settings,
+) -> None:
+    gh = FakeIssues(
+        [
+            (2929, QUEUE_TITLE),
+            (2898, f"Flaky test: {SPACED}"),
+            (2591, QUEUE_TITLE),
+            (2600, "Another bug"),
+        ]
+    )
+    failing_spaced(settings, NOW - 3 * DAY, NOW - DAY)
+    with closing(store.connect(settings.history_db)) as db:  # #2898 tracked
+        db.execute(
+            "INSERT INTO flaky_bug VALUES (?, ?, 2898, ?, ?)",
+            (settings.github_repo, SPACED, int(NOW - 3 * DAY), int(NOW - 2 * DAY)),
+        )
+        db.commit()
+
+    said = tend(gh, settings, NOW, RULE)
+
+    assert sorted(gh.closed) == [2898, 2929]
+    closings = [body for n, body in gh.comments if n in (2898, 2929)]
+    assert len(closings) == 2 and all("Duplicate of #2591" in b for b in closings)
+    assert [n for n, _ in gh.comments if n == 2591] == [2591], "its failure there"
+    assert said[:2] == [
+        f"flaky test {SPACED}: bug #2898 closed, a duplicate of #2591",
+        f"flaky test {SPACED}: bug #2929 closed, a duplicate of #2591",
+    ]
+    assert said[2] == f"flaky test {SPACED}: bug #2591 commented (1 new failure(s))"
+    with closing(store.connect(settings.history_db)) as db:
+        assert db.execute("SELECT issue FROM flaky_bug").fetchall() == [(2591,)]
+
+    failing_spaced(settings, NOW + HOUR)
+    comments = len(gh.comments)
+    said = tend(gh, settings, NOW + 2 * HOUR, RULE)
+    assert sorted(gh.closed) == [2898, 2929], "once"
+    assert [n for n, _ in gh.comments[comments:]] == [2591]
+    assert said == [f"flaky test {SPACED}: bug #2591 commented (1 new failure(s))"]
+
+
+def test_another_parameter_s_bug_is_never_closed_onto_a_hand_written_one(
+    settings: Settings,
+) -> None:
+    other = SPACED.replace("@a repeated", "glued letters")
+    gh = FakeIssues(
+        [
+            (2500, "test_a_trapped_text_is_read_in_well_under_200_ms is slow"),
+            (2591, QUEUE_TITLE),
+            (2592, f"Flaky test in the merge queue: {other}"),
+        ]
+    )
+    failing_spaced(settings, NOW - 3 * DAY, NOW - DAY)
+    tend(gh, settings, NOW, RULE)
+    assert gh.closed == [] and gh.opened == []

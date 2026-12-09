@@ -170,6 +170,22 @@ def test_a_pull_request_outside_the_rule_is_not_read(
     assert world.reruns == [] and world.comments == []
 
 
+def test_a_pull_request_the_queue_rechecks_by_its_light_lane_is_not_read(
+    db: sqlite3.Connection, settings: Settings
+) -> None:
+    """Spec tracerworks-dev#69: in the queue's test without its testing
+    label — the label came off for the light lane."""
+    world = World(settings)
+    world.pulls = [pull()]
+    db.execute(
+        "INSERT INTO merge_queue (project, pull, entered_at, state, proved_main)"
+        " VALUES (?, 1779, 0, 'testing', 'm0')",
+        (settings.github_repo,),
+    )
+    assert passes(db, world, settings, 0, 10, 30) == []
+    assert world.reruns == [] and world.comments == []
+
+
 def test_its_ci_coming_back_starts_the_clock_again(
     db: sqlite3.Connection, settings: Settings
 ) -> None:
@@ -210,7 +226,7 @@ def test_clean_s_pass_revives_after_the_queue(
     env = Env(
         settings, runner=world.gh.run, out=out, err=io.StringIO(), now=lambda: clock[0]
     )
-    monkeypatch.setattr(merge_queue, "advance", lambda gh, s, now: [])
+    monkeypatch.setattr(merge_queue, "advance", lambda gh, s, now, **kw: [])
     cli._advance_queue(env)
     clock[0] += 10 * MIN
     cli._advance_queue(env)

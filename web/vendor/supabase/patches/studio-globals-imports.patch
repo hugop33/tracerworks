@@ -1,0 +1,12 @@
+--- a/apps/studio/styles/globals.css
++++ b/apps/studio/styles/globals.css
+@@ -1,6 +1,6 @@
+-@import 'config/tailwind.config.css';
+-@import 'config/inline-code.css';
+-@import 'config/typography.css';
++@import '../../../packages/config/tailwind.config.css';
++@import '../../../packages/config/inline-code.css';
++@import '../../../packages/config/typography.css';
+ 
+ @source '../pages/**/*.{js,ts,jsx,tsx}';
+ @source '../components/**/*.{js,ts,jsx,tsx}';

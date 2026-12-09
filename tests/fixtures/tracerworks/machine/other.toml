@@ -1,0 +1,67 @@
+# The second project of `machine.toml`: another repository, every name of
+# its own (tmux session, scope, worktrees, cache), no self-hosted runner, and
+# a bound of its own on the chantiers in flight.
+[github]
+repo = "other/repo"
+ready_label = "ready-for-agent"
+launch_label = "to-launch"
+priority_label = "priority"
+star_label = "starred"
+progress_label = "in-progress"
+human_label = "needs-human"
+parent_keywords = ["Parent"]
+blocker_keywords = ["Blocked by"]
+runner = ""
+deploy_workflow = "deploy.yml"
+operator_login = "operator-login"
+worker_logins = []
+
+[natures]
+spec = "spec"
+ticket = "ticket"
+bug = "bug"
+task = "task"
+idea = "idea"
+
+[git]
+repo_dir = "/home/dev/dev/gadgets"
+remote = "origin"
+base_branch = "main"
+
+[workers]
+tmux_session = "gadgets"
+window_prefix = "worker-"
+scope_prefix = "other-"
+in_flight = 1
+test_commands = ["pytest"]
+worktree_root = "/home/dev/.agent-worktrees-other"
+branch_prefix = "agent/"
+disallowed_tools = ["mcp__database"]
+guard_probe_tool = "mcp__forbidden_probe"
+model = "big"
+effort = "high"
+models = ["big", "small"]
+model_label_prefix = "llm-"
+effort_label_prefix = "thinking-"
+primer_rules = ["TDD, preuves locales"]
+
+[install]
+config_in_repo = "tracerworks.toml"
+
+[paths]
+cache_dir = "/nonexistent/other-cache"
+
+[history]
+ci_workflow = "ci.yml"
+
+[merge_queue]
+testing_label = "merge-queue-testing"
+status_context = "merge-queue"
+nothing_check = "checks ("
+night_event = "workflow_dispatch"
+off_label = "off-queue"
+
+[waits]
+human_minutes = 30
+parked_red_minutes = 120
+memory_resume_mb = 1536

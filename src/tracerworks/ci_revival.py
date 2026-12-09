@@ -24,7 +24,14 @@ from dataclasses import dataclass, field
 
 from tracerworks import conflict_runs, texts
 from tracerworks.cleanup import Checks, checks_of
-from tracerworks.merge_queue import UNFINISHED, GitHub, Run, cancelled_runs, ran_nothing
+from tracerworks.merge_queue import (
+    UNFINISHED,
+    GitHub,
+    Run,
+    cancelled_runs,
+    ran_nothing,
+    testing_pulls,
+)
 from tracerworks.process import CommandError
 from tracerworks.settings import Settings
 
@@ -59,6 +66,14 @@ class Open:
     labels: frozenset[str]
     nothing: bool  # its CI ran nothing: documentation only
     checks: Checks = field(default_factory=lambda: Checks([], []))
+    #: the merge queue has it in test — rechecked by the light lane, its
+    #: testing label off (spec tracerworks-dev#69)
+    queue_testing: bool = False
+
+    def in_test(self, testing_label: str) -> bool:
+        """The merge queue's to read: its testing label on, or in test
+        without it (spec tracerworks-dev#69)."""
+        return self.queue_testing or testing_label in self.labels
 
 
 def open_pulls(gh: GitHub, settings: Settings) -> list[Open]:
@@ -67,6 +82,7 @@ def open_pulls(gh: GitHub, settings: Settings) -> list[Open]:
         "statusCheckRollup"
     )
     check = settings.merge_queue.nothing_check
+    testing = testing_pulls(settings)
     try:
         return [
             Open(
@@ -79,6 +95,7 @@ def open_pulls(gh: GitHub, settings: Settings) -> list[Open]:
                 labels=frozenset(str(x["name"]) for x in p.get("labels") or []),
                 nothing=ran_nothing(p.get("statusCheckRollup") or [], check),
                 checks=checks_of(p.get("statusCheckRollup") or []),
+                queue_testing=int(p["number"]) in testing,
             )
             for p in listed
         ]
@@ -101,7 +118,7 @@ def concerned(pull: Open, settings: Settings) -> bool:
         not pull.draft
         and pull.author in settings.trusted_logins
         and pull.mergeable == "MERGEABLE"
-        and settings.merge_queue.testing_label not in pull.labels
+        and not pull.in_test(settings.merge_queue.testing_label)
         and not pull.nothing
     )
 

@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
 from tests.tracerworks.fakes import GH_REFUSES_ESCAPES, FakeRunner
+from tracerworks import store
 from tracerworks.process import Result
+from tracerworks.settings import Settings
 
 REPO = "owner/repo"
 TESTING = "merge-queue-testing"
@@ -53,6 +56,16 @@ def cancelled_rollup(run: int) -> list[Check]:
 GREEN = [check("checks (lint, types, unit tests)"), check("integration")]
 DOCS = [check("changes"), check("checks (lint, types, unit tests)", "SKIPPED")]
 RED = [check("checks (lint, types, unit tests)"), check("integration", "FAILURE")]
+#: A LIGHT pull request (spec tracerworks-dev#69): its CI ran the checks and
+#: the unit tests, and skipped every heavy job — #2866 on 01/12, one
+#: line of `tracerworks.toml`.
+LIGHT = [
+    check("changes"),
+    check("checks (lint, types, unit tests)"),
+    check("compose (api)", "SKIPPED"),
+    check("integration", "SKIPPED"),
+    check("browser", "SKIPPED"),
+]
 RUNNING = [check("checks (lint, types, unit tests)", status="IN_PROGRESS")]
 
 #: A tranche's log with a failed test, and one a machine dropped.
@@ -100,6 +113,12 @@ class PR:
     unmergeable: set[str] = field(default_factory=set)
     #: the files it modifies, as GitHub lists them (#2130)
     files: list[str] = field(default_factory=list)
+    #: merged (by the queue's `gh pr merge`): closed, its state MERGED
+    merged: bool = False
+
+    @property
+    def state(self) -> str:
+        return "OPEN" if self.open else "MERGED" if self.merged else "CLOSED"
 
     @property
     def mergeable(self) -> str:
@@ -124,6 +143,8 @@ class Hub:
     comment_fails: bool = False
     #: `force-cancel` refused (HTTP 502)
     cancel_fails: bool = False
+    #: the comparison of a head with the base refused (HTTP 502): the lock's
+    compare_fails: bool = False
     clock: float = 1_800_000_000.0
     moves: list[Move] = field(default_factory=list)
     ids: count[int] = field(default_factory=lambda: count(100))
@@ -141,6 +162,21 @@ class Hub:
     #: the open issues labelled `bug`: number → title (#2130)
     bugs: dict[int, str] = field(default_factory=dict)
     bug_ids: count[int] = field(default_factory=lambda: count(900))
+    #: each status posted on a head before a merge: its fields (state,
+    #: context, target_url, description)
+    statuses: list[dict[str, str]] = field(default_factory=list)
+    #: the code files a commit changes, when not its own `src/<sha>.py` — a
+    #: merge commit changes none of its own (spec tracerworks-dev#81)
+    files: dict[str, set[str]] = field(default_factory=dict)
+    #: how long GitHub takes to push an « update branch » it accepted (0: at
+    #: once), its pushes still to come — pull → (when, the new head) — and the
+    #: seconds tracerworks waited for them (`sleep`, spec tracerworks-dev#81)
+    update_after: float = 0.0
+    pushes: dict[int, tuple[float, str]] = field(default_factory=dict)
+    slept: float = 0.0
+    #: `gh pr list` answered so far, and from which one it fails (HTTP 502)
+    lists: int = 0
+    list_fails_after: int | None = None
 
     # --- the test's hand ---------------------------------------------------- #
 
@@ -224,6 +260,23 @@ class Hub:
             "attempt": 1,
         }
 
+    def sleep(self, seconds: float) -> None:
+        """tracerworks waits: GitHub's clock goes on."""
+        self.clock += seconds
+        self.slept += seconds
+
+    def _pushed(self) -> None:
+        """The updates GitHub has pushed by now."""
+        for number, (at, new) in list(self.pushes.items()):
+            if self.clock >= at:
+                del self.pushes[number]
+                self._push_update(self.pulls[number], new)
+
+    def _push_update(self, pr: PR, new: str) -> None:
+        pr.head, pr.rollup = new, RUNNING
+        pr.shas.append(new)
+        self.runs[new] = [self._run(new, "in_progress")]
+
     def ancestors(self, sha: str) -> set[str]:
         seen, todo = set(), [sha]
         while todo:
@@ -233,13 +286,67 @@ class Hub:
                 todo.extend(self.parents.get(current, []))
         return seen
 
+    # --- the files of a commit (spec tracerworks-dev#81) ------------------- #
+
+    def content(self, sha: str) -> frozenset[str]:
+        """The commits whose changes `sha`'s files hold: every ancestor but
+        the merges, which bring nothing of their own (no conflict solved)."""
+        return frozenset(a for a in self.ancestors(sha) if len(self.parents[a]) < 2)
+
+    def tree(self, sha: str) -> str:
+        """Two commits holding the same changes have the same tree — a merge
+        of the base that brings only what the branch already had."""
+        return "t-" + "-".join(sorted(self.content(sha)))
+
+    def merge_base(self, one: str, other: str) -> str:
+        common = self.ancestors(one) & self.ancestors(other)
+        best = [
+            c for c in common
+            if not any(c != d and c in self.ancestors(d) for d in common)
+        ]  # fmt: skip
+        return sorted(best)[0]
+
+    def _changes(self, old: str, new: str) -> list[str]:
+        return sorted(self.content(new) - self.content(old))
+
+    def git(self, argv: Sequence[str], stdin: bytes | None) -> Result:
+        """The main clone's answers to the reuse of a green (#1844): this
+        world's commits, their trees and their code diffs."""
+        args = list(argv[3:])  # past `git -C <repo>`
+        if args[0] == "fetch":
+            known = args[-1] in self.parents or args[-1].startswith("refs/")
+            return Result(0, "") if known else Result(1, "", "fatal: not our ref")
+        if args[0] == "cat-file":
+            sha = args[-1].removesuffix("^{commit}")
+            return Result(0 if sha in self.parents else 1, "")
+        if args[0] == "rev-parse":
+            return Result(0, self.tree(args[1].removesuffix("^{tree}")) + "\n")
+        if args[0] == "merge-base":
+            assert args[1] == "refs/remotes/origin/main", args
+            return Result(0, self.merge_base(self.main, args[2]) + "\n")
+        if args[0] == "diff":
+            old, new = args[args.index("--") - 2 : args.index("--")]
+            changes = self._changes(old, new)
+            if "--name-only" in args:
+                names = {f for c in changes for f in self.files.get(c, {f"src/{c}.py"})}
+                return Result(0, "".join(f"{n}\n" for n in sorted(names)))
+            return Result(0, "".join(f"+{c}\n" for c in changes))
+        if args[0] == "patch-id":
+            assert stdin is not None
+            return Result(0, f"p-{'|'.join(stdin.decode().split())} {'0' * 40}\n")
+        raise AssertionError(f"unexpected git call: {argv}")
+
     # --- what GitHub answers ------------------------------------------------ #
 
     def __call__(self, argv: Sequence[str], stdin: bytes | None) -> Result:
         args = list(argv[1:])
+        self._pushed()
         if args[:2] == ["pr", "list"]:
             # Every open pull request: no label is asked for (#1801).
             assert "--label" not in args, args
+            self.lists += 1
+            if self.list_fails_after is not None and self.lists > self.list_fails_after:
+                return Result(1, "", "gh: Bad Gateway (HTTP 502)")
             return _ok([
                 {"number": p.number, "headRefOid": p.head,
                  "mergeable": p.mergeable, "statusCheckRollup": p.rollup,
@@ -258,6 +365,8 @@ class Hub:
             pr = self.pulls[int(args[2])]
             refused = pr.head in pr.unmergeable
             return _ok({"mergeable": "CONFLICTING" if refused else pr.mergeable})
+        if args[:2] == ["pr", "view"] and args[-1] == "state":
+            return _ok({"state": self.pulls[int(args[2])].state})
         if args[:2] == ["pr", "view"]:
             return _ok({"statusCheckRollup": self.rollups.get(int(args[2]), [])})
         if args[:2] == ["pr", "edit"]:
@@ -293,7 +402,7 @@ class Hub:
                     " commit cannot be cleanly created.\n"
                 )
                 return Result(1, "", answer)
-            pr.open = False
+            pr.open, pr.merged = False, True
             self.push_to_main(f"merge-{pr.number}")
             self.parents[self.main] = [self.parents[self.main][0], pr.head]
             self.moves.append(("merge", pr.number, pr.head))
@@ -330,7 +439,10 @@ class Hub:
                 if any(r["databaseId"] == run_id for r in runs):
                     fresh = self._run(sha, "in_progress")
                     attempt = max(int(r.get("attempt", 1)) for r in runs) + 1
-                    runs[:] = [{**fresh, "databaseId": run_id, "attempt": attempt}]
+                    url = f"https://github.com/{REPO}/actions/runs/{run_id}"
+                    runs[:] = [
+                        {**fresh, "databaseId": run_id, "url": url, "attempt": attempt}
+                    ]
                     pr = next(p for p in self.pulls.values() if p.head == sha)
                     pr.rollup = RUNNING
                     failed = "--failed" in args
@@ -349,6 +461,10 @@ class Hub:
             self.bugs[number] = title
             self.moves.append(("bug", number, title, stdin.decode()))
             return _ok(f"https://github.com/{REPO}/issues/{number}\n")
+        if args[:2] == ["issue", "edit"]:
+            label = args[args.index("--add-label") + 1]
+            self.moves.append(("issue-label", int(args[2]), label))
+            return _ok("")
         if args[:2] == ["issue", "comment"]:
             assert stdin is not None and "--body-file" in args
             self.moves.append(("bug-comment", int(args[2]), stdin.decode()))
@@ -370,9 +486,10 @@ class Hub:
                 return Result(1, "", refused)
             new = f"{pr.head}+{self.main}"
             self.parents[new] = [pr.head, self.main]
-            pr.head, pr.rollup = new, RUNNING
-            pr.shas.append(new)
-            self.runs[new] = [self._run(new, "in_progress")]
+            if self.update_after:
+                self.pushes[number] = (self.clock + self.update_after, new)
+            else:
+                self._push_update(pr, new)
             self.moves.append(("update", number, self.main))
             return _ok({"message": "Updating pull request branch."})
         if args[:2] == ["-X", "POST"] and args[2].endswith("/force-cancel"):
@@ -393,6 +510,7 @@ class Hub:
             fields = dict(a.split("=", 1) for a in args[3:] if "=" in a)
             pr = next(p for p in self.pulls.values() if p.head == sha)
             self.moves.append(("status", pr.number, fields["state"], fields["context"]))
+            self.statuses.append(fields)
             return _ok({})
         path = args[0]
         if "/pulls/" in path and path.split("?")[0].endswith("/files"):
@@ -421,6 +539,18 @@ class Hub:
             return Result(0, log) if log else Result(1, "", "gh: Not Found (HTTP 404)")
         if path.endswith("/git/ref/heads/main"):
             return Result(0, f"{self.main}\n")
+        if "/compare/" in path and "--paginate" in args:
+            # what a head adds to the base, every page (the lock, tracerworks-dev#59)
+            if self.compare_fails:
+                return Result(1, "", "gh: Bad Gateway (HTTP 502)")
+            base, head = path.split("?")[0].rsplit("/", 1)[1].split("...")
+            assert base == "main" and args[1:] == [
+                "--paginate",
+                "--jq",
+                ".commits[].sha",
+            ]
+            fresh = self.ancestors(head) - self.ancestors(self.main)
+            return Result(0, "".join(f"{sha}\n" for sha in sorted(fresh)))
         if "/compare/" in path:
             base, head = path.rsplit("/", 1)[1].split("...")
             if args[2] == ".behind_by":
@@ -444,7 +574,34 @@ def _iso(stamp: float) -> str:
     return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def hold(
+    settings: Settings, pull: int, holder: int, *, released: str | None = None
+) -> None:
+    """The merge queue's lock holds `pull` for `holder` (spec
+    tracerworks-dev#59), as `advance` writes it — or held so, then released
+    with the outcome `released` (`holder` merged: `updated`, `conflict`…)."""
+    with closing(store.connect(settings.history_db)) as db:
+        db.execute(
+            "INSERT INTO merge_queue_hold (project, pull, held_for, head,"
+            " found_head, at, released_at, outcome) VALUES (?, ?, ?, 'h', 'f', 0,"
+            " ?, ?)",
+            (settings.github_repo, pull, holder, 1 if released else None, released),
+        )
+
+
+def left(settings: Settings, pull: int, outcome: str = "merged") -> None:
+    """A stay of `pull` in the merge queue, out with `outcome` — as the pass
+    that merged it writes it (spec tracerworks-dev#81)."""
+    with closing(store.connect(settings.history_db)) as db:
+        db.execute(
+            "INSERT INTO merge_queue (project, pull, entered_at, state, outcome,"
+            " reason, left_at) VALUES (?, ?, 0, 'out', ?, 'r', 1)",
+            (settings.github_repo, pull, outcome),
+        )
+
+
 def wire(hub: Hub, fake: FakeRunner | None = None) -> FakeRunner:
     fake = fake or FakeRunner()
     fake.on("gh", prefix=True)(hub)
+    fake.on("git", prefix=True)(hub.git)
     return fake

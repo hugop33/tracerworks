@@ -269,12 +269,16 @@ def actions_month(
     now: float,
     days: int,
     half_life_hours: int | None = None,
+    account: str | None = None,
 ) -> dict[str, Any] | None:
+    """`account`: its minutes alone — a machine reads each owner account's
+    (spec tracerworks-dev#3); None: every reading."""
     start, end = month_bounds(now)
     points = db.execute(
         "SELECT read_at, used_minutes, included_minutes FROM actions_minutes_sample"
-        " WHERE read_at >= ? AND read_at < ? ORDER BY read_at",
-        (start, end),
+        " WHERE read_at >= ? AND read_at < ? AND (? IS NULL OR account = ?)"
+        " ORDER BY read_at",
+        (start, end, account, account),
     ).fetchall()
     if not points:
         return None
@@ -290,13 +294,16 @@ def actions_month(
     }
 
 
-def quotas(db: sqlite3.Connection, now: float, pace: Pace) -> dict[str, Any]:
+def quotas(
+    db: sqlite3.Connection, now: float, pace: Pace, account: str | None = None
+) -> dict[str, Any]:
     """The Claude week and the Actions month in progress, with their
-    projections: Measures' QUOTAS section (#2048), whatever its span."""
+    projections: Measures' QUOTAS section (#2048), whatever its span — the
+    Actions minutes of `account`, the project's owner."""
     return {
         "claude": claude_week(db, now, pace.claude_days, pace.claude_half_life_hours),
         "actions": actions_month(
-            db, now, pace.actions_days, pace.actions_half_life_hours
+            db, now, pace.actions_days, pace.actions_half_life_hours, account
         ),
     }
 
@@ -377,7 +384,10 @@ def build_trends(
     claude_days: int,
     claude_half_life_hours: int | None = None,
     actions_half_life_hours: int | None = None,
+    account: str | None = None,
 ) -> dict[str, Any]:
+    """`account`: on a machine of several owner accounts (spec
+    tracerworks-dev#3), the project's, whose Actions minutes it shows."""
     try:
         db = open_read_only(path)
     except QueryError as exc:
@@ -390,7 +400,7 @@ def build_trends(
                 "now": now,
                 "claude": claude_week(db, now, claude_days, claude_half_life_hours),
                 "actions": actions_month(
-                    db, now, actions_days, actions_half_life_hours
+                    db, now, actions_days, actions_half_life_hours, account
                 ),
                 "tokens_per_day": tokens_per_day(db, project, now),
                 "ci_per_day": ci_per_day(db, project, now),

@@ -25,17 +25,20 @@ _GREP = "Failed with result 'oom-kill'|The kernel OOM killer killed some process
 OOM_SINCE = 2 * 86400  # each reading looks back two days: a missed one is caught up
 
 
-def rows(text: str, worker_unit: str) -> list[dict[str, object]]:
+def rows(text: str, worker_unit: str, *more: str) -> list[dict[str, object]]:
     """The units the OOM killer failed (#1822), from the session's journal,
     and the workers' scopes it killed in (#2095), read in their name. A
     worker's scope that failed too (one launched before its policy) is
-    counted once, by its kill."""
-    worker_kill = re.compile(_WORKER_KILL.replace("{prefix}", re.escape(worker_unit)))
+    counted once, by its kill. On a machine of several projects (spec
+    tracerworks-dev#3), `more`: the other projects' workers' prefixes."""
+    units = (worker_unit, *more)
+    either = "|".join(re.escape(unit) for unit in units)
+    worker_kill = re.compile(_WORKER_KILL.replace("{prefix}", f"(?:{either})"))
     found: list[dict[str, object]] = []
     for line in text.splitlines():
         kill = worker_kill.match(line)
         failed = _OOM.match(line)
-        if failed and failed.group(2).startswith(worker_unit):
+        if failed and failed.group(2).startswith(units):
             failed = None
         if m := kill or failed:
             found.append({"at": int(m.group(1)), "unit": m.group(2)})
@@ -43,7 +46,7 @@ def rows(text: str, worker_unit: str) -> list[dict[str, object]]:
 
 
 def read(
-    runner: Runner, now: float, worker_unit: str
+    runner: Runner, now: float, worker_unit: str, *more: str
 ) -> list[dict[str, object]] | None:
     """The journal's OOM kills of the last two days; None when unreadable.
     `journalctl -g` answers 1 when nothing matches: none, not a failure."""
@@ -52,5 +55,5 @@ def read(
         "--since", f"@{int(now - OOM_SINCE)}", "-g", _GREP,
     ])  # fmt: skip
     if result.ok or (result.returncode == 1 and not result.stdout.strip()):
-        return rows(result.stdout, worker_unit)
+        return rows(result.stdout, worker_unit, *more)
     return None

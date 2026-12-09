@@ -95,6 +95,41 @@ class Conventions:
         return (int(match.group(1)), match.group(2)) if match else None
 
 
+@dataclass(frozen=True)
+class Scope:
+    """A worker's systemd scope, given to its project (spec tracerworks-dev#3)."""
+
+    slug: str
+    unit: str
+    spec: int
+
+
+@dataclass(frozen=True)
+class Scopes:
+    """Every project's workers' scopes on the machine (spec
+    tracerworks-dev#3): a scope is the project's whose prefix names it — one
+    at most, the load refusing prefixes that begin one another; a scope no
+    project's prefix names is no one's, never touched."""
+
+    projects: tuple[tuple[str, Conventions], ...]
+
+    @classmethod
+    def alone(cls, conventions: Conventions, slug: str = "") -> Scopes:
+        return cls(((slug, conventions),))
+
+    def of(self, cgroup: str) -> Scope | None:
+        """The worker's scope a process's cgroup is in; None for any other."""
+        for slug, conventions in self.projects:
+            found = conventions.spec_of_scope(cgroup)
+            if found is not None:
+                return Scope(slug, *found)
+        return None
+
+    @property
+    def unit_prefixes(self) -> tuple[str, ...]:
+        return tuple(c.unit_prefix for _, c in self.projects)
+
+
 def slugify(title: str) -> str:
     """An ASCII, lowercase, dash-separated slug of an issue title.
 

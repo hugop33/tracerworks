@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,7 +25,17 @@ from tests.tracerworks.test_start_stop import (
     world,
 )
 from tracerworks.cli import EXIT_OK, EXIT_REFUSED, run
-from tracerworks.frontier import BodyRules, Issue, Queue, choose, parse_issues
+from tracerworks.frontier import (
+    BodyRules,
+    Issue,
+    Queue,
+    Wait,
+    choose,
+    in_flight_wait,
+    parse_issues,
+    waits_of,
+)
+from tracerworks.process import CommandError
 from tracerworks.relauncher import RELAUNCHER_LOG_LINES
 from tracerworks.self_update import self_update
 
@@ -61,6 +72,7 @@ FACTORY = [
     gh_issue(566, "Factory 1/6 — status", "Parent : #565. Dépend de : rien."),
     gh_issue(567, "Factory 2/6 — start et stop", "Parent : #565. Dépend de : #566"),
     gh_issue(568, "Factory 3/6 — message", "Parent : #565. Dépend de : #566"),
+    gh_issue(569, "Factory 4/6 — clean", "Parent : #565. Dépend de : #567"),
     gh_issue(570, "Factory 5/6 — start-next", "Parent : #565. Dépend de : #568, #569"),
 ]
 
@@ -105,7 +117,9 @@ def test_the_head_is_the_first_ticket_whose_blockers_are_all_closed() -> None:
 
 
 def test_a_ticket_is_free_once_its_blocker_is_closed() -> None:
-    """#566 left the open list: GitHub is asked whether it is really closed."""
+    """#566 left the open list: GitHub is asked whether it is really closed —
+    for the head, then for #568, another ticket of the spec it blocks (spec
+    tracerworks-dev#75)."""
     without_566 = [i for i in FACTORY if i["number"] != 566]
     asked: list[tuple[int, list[int]]] = []
 
@@ -115,7 +129,7 @@ def test_a_ticket_is_free_once_its_blocker_is_closed() -> None:
 
     candidate, _ = choose(issues(*without_566), QUEUE, no_worker, closed)
     assert candidate is not None and candidate.head.number == 567
-    assert asked == [(567, [566])]
+    assert asked == [(567, [566]), (568, [566])]
 
 
 def test_a_blocker_absent_from_the_list_but_not_closed_still_blocks() -> None:
@@ -172,6 +186,179 @@ def test_a_ticket_whose_listed_blocker_is_open_is_not_free() -> None:
     ]
     candidate, _ = choose(issues(*tickets), QUEUE, no_worker, never_blocked)
     assert candidate is not None and candidate.head.number == 1639
+
+
+# --- every ticket judged (spec tracerworks-dev#75) ---------------------------------
+
+#: 01/12: #2859's ticket 2/6 waits for #2858, the head ticket of #2857,
+#: a spec not started; its ticket 1/6 is free.
+STATS = [
+    gh_issue(2857, "Spec — lignes cliquables", "…", ready=False),
+    gh_issue(2858, "Lignes 1/2", "## Parent\n\n#2857\n"),
+    gh_issue(2859, "Spec — Stats, Agents", "…"),
+    gh_issue(2860, "Stats 1/6", "## Parent\n\n#2859\n"),
+    gh_issue(2861, "Stats 2/6", "## Parent\n\n#2859\n\nBlocked by: #2860, #2858\n"),
+]
+
+
+def test_a_spec_whose_later_ticket_waits_for_another_spec_does_not_start() -> None:
+    candidate, skipped = choose(issues(*STATS), QUEUE, no_worker, never_blocked)
+    assert candidate is None
+    assert skipped == ["#2859: its ticket #2861 waits for #2858 (spec #2857)"]
+
+
+def test_the_other_spec_s_blocker_closed_the_spec_starts_on_its_first() -> None:
+    """#2858 left the open list: GitHub says it is closed."""
+    rest = [i for i in STATS if i["number"] not in (2857, 2858)]
+    asked: list[tuple[int, list[int]]] = []
+
+    def closed(ticket: int, unlisted: list[int]) -> bool:
+        asked.append((ticket, unlisted))
+        return False
+
+    candidate, _ = choose(issues(*rest), QUEUE, no_worker, closed)
+    assert candidate is not None and candidate.head.number == 2860
+    assert (2861, [2858]) in asked
+
+
+def test_an_unlisted_blocker_of_another_ticket_not_closed_holds_the_spec() -> None:
+    """Unreadable, or open past the list: never started on a guess."""
+    rest = [i for i in STATS if i["number"] not in (2857, 2858)]
+    candidate, skipped = choose(
+        issues(*rest), QUEUE, no_worker, never_blocked,
+        unlisted_open=lambda ticket, unlisted: 2858 in unlisted,
+    )  # fmt: skip
+    assert candidate is None
+    assert skipped == ["#2859: its ticket #2861 waits for #2858"]
+
+
+def test_the_other_tickets_native_dependencies_are_not_asked() -> None:
+    """Their native dependencies are the chantier's own sequence: only the
+    state of a blocker absent from the list is asked for them."""
+    rest = [i for i in STATS if i["number"] not in (2857, 2858)]
+    natives: list[int] = []
+
+    def native(ticket: int, _: list[int]) -> bool:
+        natives.append(ticket)
+        return False
+
+    candidate, _ = choose(
+        issues(*rest), QUEUE, no_worker, native,
+        unlisted_open=lambda ticket, unlisted: False,
+    )  # fmt: skip
+    assert candidate is not None and natives == [2860]
+
+
+def test_the_head_waiting_for_another_spec_is_named_too() -> None:
+    head = gh_issue(2860, "Stats 1/6", "## Parent\n\n#2859\n\nBlocked by: #2858\n")
+    listed = [head if i["number"] == 2860 else i for i in STATS]
+    candidate, skipped = choose(issues(*listed), QUEUE, no_worker, never_blocked)
+    assert candidate is None
+    assert skipped == ["#2859: its ticket #2860 waits for #2858 (spec #2857)"]
+
+
+def test_a_spec_cited_as_a_blocker_is_named_once() -> None:
+    cites = gh_issue(2861, "Stats 2/6", "## Parent\n\n#2859\n\nBlocked by: #2857\n")
+    listed = [cites if i["number"] == 2861 else i for i in STATS]
+    _, skipped = choose(issues(*listed), QUEUE, no_worker, never_blocked)
+    assert skipped == ["#2859: its ticket #2861 waits for #2857"]
+
+
+def test_six_tickets_blocked_one_by_another_start_on_the_first() -> None:
+    tickets = [
+        gh_issue(
+            700 + k,
+            f"Chaîne {k}/6",
+            f"## Parent\n\n#700\n\nBlocked by: #{699 + k}\n"
+            if k > 1
+            else "## Parent\n\n#700\n",
+        )
+        for k in range(1, 7)
+    ]
+    listed = issues(gh_issue(700, "Spec — six", "…"), *tickets)
+    candidate, skipped = choose(listed, QUEUE, no_worker, never_blocked)
+    assert candidate is not None and candidate.head.number == 701
+    assert skipped == []
+
+
+# --- a chantier in flight whose remaining work waits (spec #75, rule 2) -----------
+
+
+def owners(**known: tuple[int, bool]) -> Callable[[int], tuple[int, bool]]:
+    """GitHub's word on blockers absent from the list: `b<n>=(chantier, closed)`;
+    any other, unreadable."""
+
+    def read(number: int) -> tuple[int, bool]:
+        if f"b{number}" not in known:
+            raise CommandError(f"gh api issues/{number}")
+        return known[f"b{number}"]
+
+    return read
+
+
+def trusted_all(_: Issue) -> bool:
+    return True
+
+
+def in_flight(*items: dict[str, object]) -> tuple[list[Issue], dict[int, Issue]]:
+    listed = issues(*items)
+    return [i for i in listed if i.parent == 2859], {i.number: i for i in listed}
+
+
+def test_in_flight_every_ticket_waiting_names_the_other_chantier() -> None:
+    mine, listed = in_flight(*STATS)
+    rest = [t for t in mine if t.number == 2861]
+    assert in_flight_wait(2859, rest, listed, trusted_all, owners()) == Wait(
+        2861, 2858, 2857
+    )
+
+
+def test_in_flight_a_free_ticket_keeps_the_worker() -> None:
+    mine, listed = in_flight(*STATS)  # #2860 has no blocker
+    assert in_flight_wait(2859, mine, listed, trusted_all, owners()) is None
+
+
+def test_in_flight_a_closed_ticket_of_an_open_chantier_still_waits() -> None:
+    """A ticket closed is not code merged: #2857 open, #2858 closed."""
+    rest = [i for i in STATS if i["number"] not in (2858, 2860)]
+    mine, listed = in_flight(*rest)
+    read = owners(b2858=(2857, True), b2860=(2859, True))
+    assert in_flight_wait(2859, mine, listed, trusted_all, read) == Wait(
+        2861, 2858, 2857
+    )
+    # #2857 closed (merged): free
+    gone = [i for i in rest if i["number"] != 2857]
+    mine, listed = in_flight(*gone)
+    assert in_flight_wait(2859, mine, listed, trusted_all, read) is None
+
+
+def test_in_flight_its_own_sequence_waits_for_nobody() -> None:
+    """#2861 held by #2860, open, of its own spec: held, no other chantier."""
+    own = gh_issue(2861, "Stats 2/6", "## Parent\n\n#2859\n\nBlocked by: #2860\n")
+    head = gh_issue(2860, "Stats 1/6", "## Parent\n\n#2859\n\nBlocked by: #2862\n")
+    mine, listed = in_flight(own, head, gh_issue(2859, "Spec", "…"))
+    read = owners(b2862=(2859, False))
+    assert in_flight_wait(2859, mine, listed, trusted_all, read) is None
+
+
+def test_in_flight_a_blocker_github_cannot_say_raises() -> None:
+    rest = [i for i in STATS if i["number"] not in (2858, 2860)]
+    mine, listed = in_flight(*rest)
+    with pytest.raises(CommandError):
+        in_flight_wait(2859, mine, listed, trusted_all, owners())
+
+
+def test_the_queue_s_wait_reads_the_list_and_what_the_snapshot_knows() -> None:
+    _, listed = in_flight(*STATS)
+    tickets = [i for i in listed.values() if i.parent == 2859]
+    assert waits_of(2859, tickets, listed, trusted_all) == Wait(2861, 2858, 2857)
+    alone = {n: i for n, i in listed.items() if n not in (2857, 2858)}
+    assert waits_of(2859, tickets, alone, trusted_all) is None
+    # #2858 a pull request of #2857, or a closed ticket of it: `elsewhere` says
+    assert waits_of(2859, tickets, alone, trusted_all, {2858: 2857}) == Wait(
+        2861, 2858, 2857
+    )
+    assert waits_of(2859, tickets, alone, trusted_all, {2858: 2859}) is None
 
 
 @pytest.mark.parametrize(

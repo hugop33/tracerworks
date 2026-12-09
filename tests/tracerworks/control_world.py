@@ -19,7 +19,10 @@ from typing import Any
 from tests.tracerworks.fakes import FakeRunner
 
 REPO = "owner/repo"
-PR_FIELDS = "number,title,headRefName,autoMergeRequest,statusCheckRollup,url,mergeable"
+PR_FIELDS = (
+    "number,title,headRefName,headRefOid,autoMergeRequest,statusCheckRollup,url,"
+    "mergeable"
+)
 
 
 def check(
@@ -119,7 +122,7 @@ def run(
 
 
 #: The dated listing (`actions/runs`, no `status=`), newest created first —
-#: the one source of the Contrôle's runs and the failed-run events (#825).
+#: the one source of the Contrôle's runs (#825).
 LATEST_RUNS = [
     run(
         101,

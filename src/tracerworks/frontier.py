@@ -17,17 +17,32 @@ read: a third party can neither add work to a chantier nor reorder it. It
 still blocks a trusted ticket that names it, and native dependencies block
 whoever made them — the trust rule only holds work back, never lets it
 through. The spec's launch label must have been put by the operator.
+
+EVERY TICKET IS JUDGED (spec tracerworks-dev#75). On 01/12, #2859 started
+on its free ticket 1/6; its ticket 2/6 waited for a ticket of #2857, a
+spec not started — the worker finished 1/6, then rested an hour holding its
+session, the one #2857 needed. A spec starts only when none of its open
+tickets waits for another chantier: each blocker of another spec is read as
+the head's is (today's rule, or the chain's verdict), one of its own spec is
+the chantier's sequence and holds nothing. One chainable parent, whichever
+ticket names it, is the spec's chain; two, it waits. The refusal names the
+ticket and what it waits for (`Wait`).
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
+from typing import TYPE_CHECKING
 
 from tracerworks import texts
+
+if TYPE_CHECKING:  # chains reads issues as this module parses them
+    from tracerworks.chains import Chain, Verdict
 
 _REF = re.compile(r"#(\d+)")
 
@@ -108,7 +123,6 @@ class Issue:
     body: str = ""
     created_at: int | None = None  # epoch seconds, when the list asked for it
     author: str | None = None  # its author's login, when the list asked for it
-    closed_at: int | None = None
 
 
 def parse_issues(payload: str, rules: BodyRules) -> list[Issue]:
@@ -126,7 +140,6 @@ def parse_issues(payload: str, rules: BodyRules) -> list[Issue]:
                 blockers=rules.blockers(body),
                 body=body,
                 created_at=_epoch(item.get("createdAt")),
-                closed_at=_epoch(item.get("closedAt")),
                 author=_login(item.get("author")),
             )
         )
@@ -148,9 +161,102 @@ def _epoch(value: object) -> int | None:
 
 
 @dataclass(frozen=True)
+class Wait:
+    """A ticket of a spec held by another chantier (spec tracerworks-dev#75):
+    the ticket, its blocker (None: one GitHub cannot say), the chantier that
+    blocker belongs to (None: unknown) — and, held by two chainable parents,
+    the second one."""
+
+    ticket: int
+    blocker: int | None
+    spec: int | None
+    other: int | None = None
+
+    def says(self, n: int) -> str:
+        if self.other is not None:
+            return texts.TWO_PARENTS.format(n=n, spec=self.spec, other=self.other)
+        if self.blocker is None:
+            return texts.TICKET_UNREADABLE.format(n=n, ticket=self.ticket)
+        if self.spec is None or self.spec == self.blocker:
+            return texts.TICKET_WAITS_FOR.format(
+                n=n, ticket=self.ticket, blocker=self.blocker
+            )
+        return texts.TICKET_WAITS.format(
+            n=n, ticket=self.ticket, blocker=self.blocker, spec=self.spec
+        )
+
+
+def chantier_of(issue: Issue, trusted: Callable[[Issue], bool]) -> int | None:
+    """The chantier an issue belongs to: its spec, or itself — a stranger's
+    names none (#1529)."""
+    if not trusted(issue):
+        return None
+    return issue.parent if issue.parent is not None else issue.number
+
+
+def waits_of(
+    spec: int,
+    tickets: Iterable[Issue],
+    listed: Mapping[int, Issue],
+    trusted: Callable[[Issue], bool],
+    elsewhere: Mapping[int, int] | None = None,
+) -> Wait | None:
+    """The first ticket of `spec` that waits for another chantier, as the
+    open list says — no call to GitHub: a blocker open in it (`listed`) that
+    is not of this spec, or one `elsewhere` gives a chantier to (an open pull
+    request of a chantier, a closed ticket of a spec still open)."""
+    for ticket in sorted(tickets, key=lambda i: i.number):
+        for number in ticket.blockers:
+            issue = listed.get(number)
+            if issue is not None:
+                owner = chantier_of(issue, trusted)
+                if owner != spec:
+                    return Wait(ticket.number, number, owner)
+            elif elsewhere and elsewhere.get(number, spec) != spec:
+                return Wait(ticket.number, number, elsewhere[number])
+    return None
+
+
+def in_flight_wait(
+    spec: int,
+    tickets: Iterable[Issue],
+    listed: Mapping[int, Issue],
+    trusted: Callable[[Issue], bool],
+    unlisted: Callable[[int], tuple[int, bool]],
+) -> Wait | None:
+    """A chantier in flight whose remaining work all waits (spec
+    tracerworks-dev#75, rule 2): None as soon as one open ticket is free;
+    else the first that waits for another chantier NOT MERGED — a blocker of
+    it open, or closed while its chantier is still open (a closed ticket is
+    not merged code). A blocker of `spec` is its own sequence: it holds the
+    ticket, waits for nobody. `unlisted(b)`: a blocker absent from the list,
+    its chantier and whether it is closed — raising when GitHub cannot say."""
+    found: Wait | None = None
+    for ticket in sorted(tickets, key=lambda i: i.number):
+        held = False
+        for number in ticket.blockers:
+            issue = listed.get(number)
+            if issue is not None:
+                owner = chantier_of(issue, trusted)
+                closed = False
+            else:
+                owner, closed = unlisted(number)
+            if closed and (owner == spec or owner not in listed):
+                continue  # done: its own sequence, or its chantier closed
+            held = True
+            if owner != spec and found is None:
+                found = Wait(ticket.number, number, owner or number)
+        if not held:
+            return None
+    return found
+
+
+@dataclass(frozen=True)
 class Candidate:
     spec: Issue
     head: Issue  # the ticket the worker will take first
+    #: started on its parent's branch (spec tracerworks-dev#59); None: the base
+    chain: Chain | None = None
 
 
 @dataclass(frozen=True)
@@ -179,16 +285,88 @@ def head_of(
     blocked_elsewhere: Callable[[int, list[int]], bool],
 ) -> Issue | None:
     """The first open ticket on the frontier: unassigned, every blocker closed."""
+    found = free_ticket(tickets, open_numbers, blocked_elsewhere)
+    return found[0] if found is not None else None
+
+
+def free_ticket(
+    tickets: Iterable[Issue],
+    open_numbers: set[int],
+    blocked_elsewhere: Callable[[int, list[int]], bool],
+    chained: Callable[[Issue], Verdict] | None = None,
+) -> tuple[Issue, Chain | None] | None:
+    """The first open ticket on the frontier, and its chain. `chained`
+    (spec tracerworks-dev#59): the verdict on its blockers of other specs —
+    held, or the blockers its chain answers; the others as today."""
     for ticket in sorted(tickets, key=lambda i: i.number):
         if ticket.assigned:
             continue
-        if any(b in open_numbers for b in ticket.blockers):
+        verdict = chained(ticket) if chained is not None else None
+        if verdict is not None and verdict.blocked:
             continue
-        unlisted = [b for b in ticket.blockers if b not in open_numbers]
+        chain = verdict.chain if verdict is not None else None
+        answered = chain.blockers if chain is not None else frozenset()
+        rest = [b for b in ticket.blockers if b not in answered]
+        if any(b in open_numbers for b in rest):
+            continue
+        unlisted = [b for b in rest if b not in open_numbers]
         if blocked_elsewhere(ticket.number, unlisted):
             continue
-        return ticket
+        return ticket, chain
     return None
+
+
+def _rest_waits(
+    spec: int,
+    tickets: Iterable[Issue],
+    listed: Mapping[int, Issue],
+    trusted: Callable[[Issue], bool],
+    unlisted_open: Callable[[int, list[int]], bool],
+    chained: Callable[[Issue], Verdict] | None,
+) -> tuple[Wait | None, list[Chain]]:
+    """The spec's other open tickets (spec tracerworks-dev#75): the first
+    that waits for another chantier, else the chains their verdicts give. A
+    blocker of this spec is the chantier's sequence: the head chose it."""
+    found: list[Chain] = []
+    for ticket in sorted(tickets, key=lambda i: i.number):
+        verdict = chained(ticket) if chained is not None else None
+        if verdict is not None and verdict.blocked:
+            return verdict.wait or Wait(ticket.number, None, None), []
+        chain = verdict.chain if verdict is not None else None
+        if chain is not None:
+            found.append(chain)
+        answered = chain.blockers if chain is not None else frozenset()
+        unlisted = []
+        for number in ticket.blockers:
+            if number in answered:
+                continue
+            issue = listed.get(number)
+            if issue is None:
+                unlisted.append(number)
+            elif (owner := chantier_of(issue, trusted)) != spec:
+                return Wait(ticket.number, number, owner), []
+        for number in unlisted:
+            if unlisted_open(ticket.number, [number]):
+                return Wait(ticket.number, number, None), []
+    return None, found
+
+
+def _one_chain(
+    chains: Iterable[Chain | None], ticket: int
+) -> tuple[Chain | None, Wait | None]:
+    """The spec's chain: its tickets' chainable parents, ONE — two, it waits."""
+    by_parent: dict[int, list[Chain]] = {}
+    for chain in chains:
+        if chain is not None:
+            by_parent.setdefault(chain.parent, []).append(chain)
+    if not by_parent:
+        return None, None
+    if len(by_parent) > 1:
+        first, second = sorted(by_parent)[:2]
+        return None, Wait(ticket, None, first, second)
+    [same] = by_parent.values()
+    answered = frozenset(b for chain in same for b in chain.blockers)
+    return replace(same[0], blockers=answered), None
 
 
 def choose(
@@ -198,6 +376,8 @@ def choose(
     blocked_elsewhere: Callable[[int, list[int]], bool],
     trusted: Callable[[Issue], bool] = lambda issue: True,
     launched: Callable[[Issue], str | None] = lambda spec: None,
+    chained: Callable[[Issue, Issue], Verdict] | None = None,
+    unlisted_open: Callable[[int, list[int]], bool] | None = None,
 ) -> tuple[Candidate | None, list[str]]:
     """The first eligible chantier of the queue, its head ticket, and why
     others were skipped.
@@ -210,10 +390,18 @@ def choose(
 
     `trusted(issue)`: whether its author is a trusted login (#1529);
     `launched(spec)`: why its launch label does not count (None: put by the
-    operator) — asked for the first spec otherwise eligible only.
+    operator) — asked for the first spec otherwise eligible only;
+    `chained(spec, ticket)`: the chain relation (spec tracerworks-dev#59),
+    None: today's frontier;
+    `unlisted_open(t, [b])`: whether a blocker absent from the list is not
+    closed, for the spec's other tickets (spec tracerworks-dev#75) — their
+    native dependencies are the chantier's own sequence, not asked; None:
+    `blocked_elsewhere` answers.
     """
     issues = list(open_issues)
-    open_numbers = {i.number for i in issues}  # any author's: it holds back
+    listed = {i.number: i for i in issues}  # any author's: it holds back
+    open_numbers = set(listed)
+    still_open = unlisted_open or blocked_elsewhere
     children: dict[int, list[Issue]] = {}
     for issue in issues:
         if issue.parent is not None and trusted(issue):
@@ -232,13 +420,34 @@ def choose(
         if worker is not None:
             skipped.append(texts.SKIPPED_SPEC.format(n=spec.number, why=worker))
             continue
-        head = head_of(children[spec.number], open_numbers, blocked_elsewhere)
-        if head is None:
-            skipped.append(texts.NO_FREE_TICKET.format(n=spec.number))
+        tickets = children[spec.number]
+        verdict_of = partial(chained, spec) if chained is not None else None
+        found = free_ticket(tickets, open_numbers, blocked_elsewhere, verdict_of)
+        if found is None:
+            wait = waits_of(spec.number, tickets, listed, trusted)
+            if wait is None and verdict_of is not None:
+                # the verdicts `free_ticket` asked already: read once (`Reader`)
+                judged = (t for t in tickets if not t.assigned)
+                wait = next((v.wait for t in judged if (v := verdict_of(t)).wait), None)
+            skipped.append(
+                wait.says(spec.number)
+                if wait is not None
+                else texts.NO_FREE_TICKET.format(n=spec.number)
+            )
+            continue
+        head, chain = found
+        rest = [t for t in tickets if t.number != head.number]
+        wait, more = _rest_waits(
+            spec.number, rest, listed, trusted, still_open, verdict_of
+        )
+        if wait is None:
+            chain, wait = _one_chain([chain, *more], head.number)
+        if wait is not None:
+            skipped.append(wait.says(spec.number))
             continue
         refused = launched(spec)
         if refused is not None:
             skipped.append(texts.SKIPPED_SPEC.format(n=spec.number, why=refused))
             continue
-        return Candidate(spec, head), skipped
+        return Candidate(spec, head, chain), skipped
     return None, skipped

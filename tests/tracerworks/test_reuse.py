@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.tracerworks.git_world import PULL, START, Repos
+from tracerworks import reuse
 from tracerworks.reuse import Earlier, judge
 
 APP = START + "\n\ndef b():\n    return 2\n"
@@ -181,3 +182,122 @@ def test_an_earlier_head_git_cannot_have_is_passed_over(repos: Repos) -> None:
     gone = "0" * 40
     verdict = judge(repos.code(), PULL, head, [green(gone)])
     assert (verdict.reused_from, verdict.decided) == (None, True)
+
+
+# --- the same file tree (spec tracerworks-dev#81) ------------------------------ #
+
+
+def chained(repos: Repos) -> tuple[str, str]:
+    """#7 branched from another pull request's branch, `parent`: its light
+    lane green at `before`; then `parent` merged by the queue, and GitHub's
+    update of #7 with the base — the head to judge."""
+    repos.branch("parent")
+    repos.commit("parent", branch="parent", files={"src/parent.py": "p = 1\n"})
+    repos.branch("feature", at="parent")
+    before = repos.commit("feature", branch="feature", files={"src/app.py": APP})
+    repos.merge("parent", into="main", pull=False)
+    return before, repos.merge_main("feature")
+
+
+def test_a_head_with_the_same_file_tree_enters_on_the_green(repos: Repos) -> None:
+    """Its parent merged, nothing else: the updated head is, file for file,
+    the head already green."""
+    before, head = chained(repos)
+    verdict = judge(repos.code(), PULL, head, [green(before)])
+    assert verdict.reused_from == before, verdict.why
+    assert verdict.why == f"same file tree as {before[:8]}"
+    assert reuse.rule_of(verdict.why) == "same file tree"
+
+
+def test_the_same_file_tree_reuses_where_the_code_diff_differs(repos: Repos) -> None:
+    """The case of 01/12 (#2868): the base changed the chained branch's
+    file, the parent was updated with it by the queue and the chained branch
+    merged it by itself; the parent merged, the update of the chained branch
+    has the tree of its green head, but its diff from the base is no longer
+    that head's (the parent's code left it), and its first head shares a file
+    with the base: only the tree tells."""
+    repos.branch("parent")
+    repos.commit("parent", branch="parent", files={"src/parent.py": "p = 1\n"})
+    repos.branch("feature", at="parent")
+    first = repos.commit("feature", branch="feature", files={"src/app.py": APP})
+    repos.commit("other", branch="main", files={"src/app.py": "# top\n" + START})
+    repos.merge("main", into="parent", pull=False)  # the queue's update
+    before = repos.merge_main("feature")  # its worker's merge of the base
+    repos.merge("parent", into="main", pull=False)  # the queue merges it
+    head = repos.merge_main("feature")  # GitHub's update
+    code = repos.code()
+    code.fetch(PULL)
+    assert code.diff(head).patch_id != code.diff(before).patch_id
+    verdict = judge(code, PULL, head, [green(before), green(first)])
+    assert verdict.reused_from == before, verdict.why
+
+
+def test_another_merge_in_between_falls_to_the_same_code_diff(repos: Repos) -> None:
+    """The counter-proof: the base brought more than the parent — another
+    tree; the rule of #1844 decides, as before."""
+    repos.branch("parent")
+    repos.commit("parent", branch="parent", files={"src/parent.py": "p = 1\n"})
+    repos.branch("feature", at="parent")
+    before = repos.commit("feature", branch="feature", files={"src/app.py": APP})
+    repos.merge("parent", into="main", pull=False)
+    repos.commit("other", branch="main", files={"src/other.py": "o = 1\n"})
+    head = repos.merge_main("feature")
+    verdict = judge(repos.code(), PULL, head, [green(before)])
+    assert verdict.reused_from == before
+    assert verdict.why == f"same code diff as {before[:8]}"
+    assert reuse.rule_of(verdict.why) == "same code diff"
+
+
+def test_another_merge_touching_its_code_reuses_nothing(repos: Repos) -> None:
+    """Another tree, and the base changed a file it changes: its light lane."""
+    repos.branch("parent")
+    repos.commit("parent", branch="parent", files={"src/parent.py": "p = 1\n"})
+    repos.branch("feature", at="parent")
+    before = repos.commit("feature", branch="feature", files={"src/app.py": APP})
+    repos.merge("parent", into="main", pull=False)
+    repos.commit("other", branch="main", files={"src/app.py": "# top\n" + START})
+    head = repos.merge_main("feature")
+    assert judge(repos.code(), PULL, head, [green(before)]).reused_from is None
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
+def test_the_same_file_tree_red_reuses_nothing(repos: Repos, conclusion: str) -> None:
+    before, head = chained(repos)
+    verdict = judge(repos.code(), PULL, head, [green(before, conclusion)])
+    assert (verdict.reused_from, verdict.decided) == (None, True)
+    assert verdict.why == f"the light lane of {before[:8]} ended {conclusion}"
+
+
+def test_the_same_file_tree_still_running_is_asked_again(repos: Repos) -> None:
+    before, head = chained(repos)
+    verdict = judge(repos.code(), PULL, head, [green(before, "", finished=False)])
+    assert (verdict.reused_from, verdict.decided) == (None, False)
+
+
+def test_the_same_file_tree_cancelled_passes_to_the_head_before(
+    repos: Repos,
+) -> None:
+    """An empty commit pushed on a green one cut its own light lane short:
+    the green before it, the same tree, still counts."""
+    first = opened(repos)
+    middle = repos.commit("empty", branch="feature")
+    head = repos.commit("empty again", branch="feature")
+    earlier = [green(middle, "cancelled"), green(first)]
+    verdict = judge(repos.code(), PULL, head, earlier)
+    assert verdict.reused_from == first
+    assert verdict.why == f"same file tree as {first[:8]}"
+
+
+def test_the_same_file_tree_is_looked_for_first_among_every_earlier_head(
+    repos: Repos,
+) -> None:
+    """Before the same code diff (spec tracerworks-dev#81): a newer head of
+    the same code diff, its light lane still running, never hides an older
+    head of the very same files, green."""
+    first = opened(repos)
+    middle = repos.commit("doc", branch="feature", files={"docs/a.md": "b\n"})
+    head = repos.commit("doc back", branch="feature", files={"docs/a.md": "a\n"})
+    earlier = [green(middle, "", finished=False), green(first)]
+    verdict = judge(repos.code(), PULL, head, earlier)
+    assert verdict.reused_from == first, verdict.why
+    assert verdict.why == f"same file tree as {first[:8]}"

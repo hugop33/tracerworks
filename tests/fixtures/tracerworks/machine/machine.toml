@@ -1,0 +1,48 @@
+# A machine of two projects for tracerworks's tests (spec tracerworks-dev#3):
+# what they share, each project in its own file beside this one. Its values
+# are the machine's keys of `../project.toml`, so that a machine listing
+# only `owner.toml` loads the same project as that file alone.
+
+[[project]]
+slug = "owner"
+file = "owner.toml"
+
+[[project]]
+slug = "other"
+file = "other.toml"
+
+[workers]
+operator = "Sam"
+stripped_env = ["GUARD_ESCAPE"]
+github_token_file = "/nonexistent/worker-github.token"
+
+[install]
+source_dir = "tools/tracerworks"
+
+[paths]
+state_file = "/nonexistent/state.yaml"
+install_dir = "/nonexistent/install"
+bin_dir = "/nonexistent/bin"
+relauncher_log = "/nonexistent/next.log"
+relauncher_timer = "tracerworks-next-fixture.timer"
+
+[serve]
+host = "127.0.0.1"
+port = 8787
+secret_file = "/nonexistent/dashboard.secret"
+service = "tracerworks-serve-fixture"
+
+[quotas]
+claude_file = "/nonexistent/claude-quota.json"
+claude_statusline = false
+billing_token_file = "/nonexistent/github-billing.token"
+actions_included_minutes = 2000
+
+[history]
+db = "/nonexistent/history.sqlite3"
+health_log = "/nonexistent/vps-health.log"
+backup_dir = "/nonexistent/backups"
+
+[alerts]
+telegram_chat_id = "42"
+telegram_token_file = "/nonexistent/telegram.token"

@@ -39,7 +39,6 @@ WINDOW_EXISTS = "{window} already exists ({state})"
 PREPARED = "#{n}: worktree {path} on {branch} ({how}), primer {primer}"
 RESUMED = "resumed"
 CREATED_FROM = "created from {base}"
-#: `history.py` reads this line back from the journal (its French form too).
 LAUNCHED = "{window} launched ({provider}; {level})"
 #: a resumed worker's model and effort, read from its spec's labels (#2251)
 RESUMED_AT_LEVEL = "#{n}: resumed with {level}"
@@ -48,14 +47,20 @@ STOPPED_WITH_WORKTREE = "stopped (worktree present): resume it with an explicit 
 HAS_WORKER = "already has a worker ({state})"
 SKIPPED = "skipped — {reason}"
 NO_CANDIDATE = "no spec {ready} + {launch} with a free head ticket"
+NO_CANDIDATE_ANYWHERE = "no project has a spec to start — {each}"
 
 # --- the factory's order (#1823; the lanes before it, #1261) ---
 
 ROLE_DEVELOPMENT = "in development"
 ROLE_CI = "light check"  # the words of its state (#1729)
 ROLE_SET_ASIDE = "parked (set aside)"
+ROLE_SESSION_ENDED = "parked (session ended)"  # spec tracerworks-dev#24
 ORDER_LINE = "{rank} #{n} {state}"
 ORDER_FULL = "{n} in flight, the limit is {limit} — waits for a place"
+#: a project's own limit, under the machine's (spec tracerworks-dev#3)
+PROJECT_FULL = (
+    "{n} in flight in this project, its own limit is {limit} — waits for a place"
+)
 SESSIONS_FULL = "{n}/{max} sessions busy: {held}"
 ORDER_UNREADABLE = "the order unreadable (history base): {error}"
 ENTERED = "#{n} entered the factory{how}"
@@ -78,16 +83,63 @@ ASIDE_NOT_WRITTEN = (
 )
 SET_ASIDE_BY = "#{n} set aside (session {session}) by {who}"
 SET_ASIDE_FOR = "#{n} set aside (session {session}) for #{red}'s red, better ranked"
+#: a lowered sessions limit applies itself (spec tracerworks-dev#154)
+SESSIONS_LOWERED = "sessions {busy}/{max}, the limit lowered"
+SET_ASIDE_LOWERED = "#{n} set aside: {why}"
 ASIDE_RESUMED = "#{n}: a session free — {window} resumed (claude --resume {session})"
 ASIDE_NOT_FORGOTTEN = (
     "#{n}: its set-aside session NOT forgotten (history base): {error}"
 )
 ASIDE_WAITS = "#{n} set aside — waits: {sessions}"
+# spec tracerworks-dev#75: a chantier in flight whose remaining tickets all
+# wait, one for another chantier — its session given back until that merges
+TICKET_WAITS_ON = "#{ticket} waits for #{blocker} (#{spec})"
+TICKET_WAITS_ON_ITSELF = "#{ticket} waits for #{blocker}"
+SET_ASIDE_WAITS = "#{n} set aside (session {session}): {waits} to merge"
+WOULD_SET_ASIDE_WAITS = "#{n}: {waits} to merge — would be set aside"
+ASIDE_WAITS_MERGE = "#{n} set aside — {waits} to merge"
+ASIDE_CHAINED = (
+    "#{n}: #{parent} chainable — resumed on its branch {branch}"
+    " (PR #{pull} at {sha}, not merged yet)"
+)
+ASIDE_MERGED = "#{n}: #{parent} merged — resumed on {base}"
 ASIDE_STALE = "#{n} has its window again: no longer set aside"
+# A worker's session that died in development (spec tracerworks-dev#24).
+ENDED_SEEN = (
+    "#{n}: its session ended ({when}, {cause}) — resumed at the next free session"
+)
+ENDED_CAUSE_OOM = "OOM kill in {unit}"
+ENDED_CAUSE_UNKNOWN = "cause unknown"
+ENDED_AGAIN = (
+    "#{n}: its session ended again ({cause}), {minutes} min after its resume"
+    " — not resumed: `tracerworks start {n}` resumes it"
+)
+ENDED_DUE = "#{n} session ended, a session free"
+ENDED_WAITS = "#{n} session ended — waits: {sessions}"
+ENDED_CLOSED = "#{n} session ended — not resumed: its spec is closed"
+ENDED_NO_SESSION = (
+    "#{n} session ended — not resumed: no Claude session found for its worktree;"
+    " `tracerworks start {n}` relaunches it"
+)
+ENDED_RESUMED = (
+    "#{n}: a session free — {window} resumed after its session ended"
+    " (claude --resume {session})"
+)
+ENDED_UNREADABLE = "sessions ended: their deaths unreadable (history base): {error}"
+ENDED_NOT_FORGOTTEN = "#{n}: its session's ends NOT forgotten (history base): {error}"
+ENDED_NOT_MARKED = "#{n}: NOT resumed, its resume not recorded (history base): {error}"
+HISTORY_DEATH = "{when} — session ended — {cause}"
+HISTORY_DEATH_RESUMED = "{when} — resumed after its session ended — {cause}"
 RED_WAITS_SESSION = (
     "#{n}: PR #{pull} needs its worker — waits: {sessions}, none ranked after it"
     " at a safe point yet"
 )
+# a chantier its worker's background job holds (spec tracerworks-dev#101)
+RED_WAITS_JOB = (
+    "#{n}'s red waits: {held} waits on its background job ({minutes} min,"
+    " past {cap} min it goes)"
+)
+RED_WAITS_SHELL = "#{n}'s red waits: {held} has a shell still running"
 HEAD_TICKET = "#{n} {title} — head ticket {head}"
 # a spec whose `start` was refused for want of a place (#2118)
 PLACE_WAITS = "{reason} — #{n} waits for a place — it comes back before any new spec"
@@ -125,6 +177,11 @@ KEPT_BACKGROUND = (
     "#{n} kept — PR #{pull} open, its worker waits on its background job"
     " ({minutes} min, parked past {cap} min)"
 )
+KEPT_WAITS_BACKGROUND = (
+    "#{n} kept — {waits} to merge, but its worker waits on its background job"
+    " ({minutes} min, set aside past {cap} min)"
+)
+KEPT_WAITS_SHELL = "#{n} kept — {waits} to merge, but a shell is still running"
 PARKED_PAST_BACKGROUND = (
     "#{n}: its background job runs for {minutes} min, past {cap} min — not waited for"
 )
@@ -144,6 +201,10 @@ PARKED_UNREADABLE = "parked sessions unreadable (history base): {error}"
 RESUME_PENDING = "#{n} kept — PR #{pull} red after the merge, its parked worker resumes"
 RESUMED_PARKED = (
     "#{n}: PR #{pull} needs its worker — {window} resumed (claude --resume {session})"
+)
+PARKED_EXHAUSTED = (
+    "#{n}: PR #{pull} red, told twice without an answer — resumes exhausted,"
+    " needs someone (tracerworks start {n})"
 )
 RESUMED_AGAIN = (
     "#{n}: PR #{pull} red, its resume left unanswered (no push, no comment) —"
@@ -195,13 +256,25 @@ WHY_DEAD = "its provider is gone from its window"
 WHY_NEEDS_HUMAN = "asked on #{issue}"
 WHY_SET_ASIDE_BY_HAND = "set aside by hand"
 WHY_SET_ASIDE_FOR = "set aside for #{spec}"
+WHY_SET_ASIDE_LOWERED = "set aside: {why}"
+WHY_SET_ASIDE_WAITS = "set aside for #{spec}: {waits} to merge"
 WHY_PARKED_CI = "PR #{pull}, its session closed"
 WHY_PARKED_RED = "PR #{pull} red, not resumed yet"
+#: its resumes exhausted (spec tracerworks-dev#91): nobody will resume it
+WHY_PARKED_EXHAUSTED = (
+    "PR #{pull} red, resumes exhausted — needs someone (tracerworks start {spec})"
+)
 WHY_PARKED_CONFLICT = "PR #{pull} in conflict, not resumed yet"
+#: its pull request held out of the merge queue by the lock (spec tracerworks-dev#59)
+WHY_HELD = "waits for #{pull} to merge"
 WHY_CI = "PR #{pull}"
 WHY_AT_REST = "at rest"
 WHY_FIELD_TAKEN = 'at rest, text waiting in its field: "{text}"'
 WHY_STOPPED = "stopped"
+WHY_SESSION_ENDED = "session ended, resumed at the next free session"
+WHY_SESSION_ENDED_TWICE = (
+    "session ended twice, not resumed: tracerworks start resumes it"
+)
 WHY_MEMORY = "waits for memory"
 HISTORY_NONE = "#{spec}: no state recorded yet (serve records them)"
 HISTORY_STEP = "{when} — {state}{lane} — {cause}"
@@ -300,6 +373,166 @@ CAP_REACHED = (
     "cap reached: no new Claude worker by start-next; the running workers go on"
 )
 NO_WORKER_FOR = "no worker for #{n}"
+
+# --- a machine of several projects (spec tracerworks-dev#3) ---
+
+NO_SUCH_PROJECT = "no project {slug!r} on this machine: {slugs}"
+WHICH_ONE = "{what}: this machine serves several projects — name one: {choices}"
+NOT_OF_PROJECT = "{slug}#{n} is not a spec of --project {project}"
+STATUS_PROJECT = "── {slug} · {repo} ──"
+STATUS_MACHINE = "── the machine ──"
+
+# --- a project put on the machine, or taken off (spec tracerworks-dev#9) ---
+
+ADD_HEAD = "project add {repo} — slug {slug}"
+ADD_STEP = "  {name}: {text}"
+ADD_NOTHING_LEFT = "Left to do: nothing."
+ADD_LEFT = "Left to do:"
+ADD_LEFT_ITEM = "  - {text}"
+NOT_A_REPO = "{repo!r} is not a repository: <owner>/<name>"
+NOT_A_MACHINE = (
+    "{file} is a project file alone: a machine file lists the projects"
+    " ([[project]]) — write one first (the runbook: one machine, several"
+    " projects), then add"
+)
+ALREADY_SERVED = (
+    "{repo} is already on this machine, as {slug}: run again without --slug,"
+    " or with --slug {slug}"
+)
+BAD_SLUG = (
+    "slug {slug!r}: lowercase letters, digits and dashes, a letter or digit"
+    " first — name it with --slug <slug>"
+)
+SLUG_TAKEN = (
+    "the slug {slug!r} is {repo}'s on this machine — choose another: --slug <slug>"
+)
+NAMES_SHARED = "{error} — choose another slug: --slug <slug>"
+ADD_NO_TOKEN = (
+    "none of the workers' ({why}): they will use the machine's authentication"
+)
+ADD_TOKEN_REACHES = "the workers' token reaches {repo}"
+TOKEN_DOES_NOT_REACH = (
+    "the workers' GitHub token {path} does not reach {repo} (HTTP {status}):"
+    " check the name, or give it access to {repo} (GitHub, Settings, Developer"
+    " settings, its fine-grained token, Repository access) — then run again"
+)
+FOLDER_IN_THE_WAY = (
+    "{path} is there and is not a clone: move it away, or clone {repo} there,"
+    " then run again"
+)
+CLONE_OF_ANOTHER = (
+    "{path} is a clone of {url}, not of {repo}: move it away, then run again"
+)
+CLONE_FAILED = (
+    "git clone of {repo} into {path} failed: {error} — check the name and the"
+    " machine's GitHub login, then run again"
+)
+ADD_CLONED = "cloned into {path}"
+ADD_ALREADY_CLONED = "already cloned: {path} (fetched)"
+ADD_CI = "{ci} runs on pull requests{among}"
+ADD_CI_AMONG = " (of {names})"
+ADD_CI_OTHER = "the file names {ci}, but what runs on pull requests is {found}"
+ADD_LEFT_CI_NAME = "[history] ci_workflow = {found!r} in the project file (not {ci!r})"
+ADD_FILE_WRITTEN = "written: {path}"
+ADD_FILE_KEPT = "already there, kept as it is: {path}"
+ADD_LABELS = "{created} created, {there} there already"
+ADD_LABELS_ALL = "all {count} there already"
+ADD_LABELS_UNREAD = "not read: {error}"
+ADD_LEFT_LABELS = "the labels: run again once GitHub answers"
+ADD_LABELS_FAILED = "labels not created: {names} — run again"
+ADD_LISTED = "{slug} listed in {file}"
+ADD_ALREADY_LISTED = "{slug} already listed in {file}"
+#: the state file's settings of a slug (spec tracerworks-dev#123)
+SLUG_SETTINGS_OF_ANOTHER = (
+    "{path} holds settings of {slug!r} set for {whose}, not {repo} —"
+    " tracerworks project remove {slug} forgets them"
+)
+SETTINGS_UNNAMED = "a repository it does not name"
+ADD_SETTINGS_KEPT = "those set before for {repo} in {path} apply again"
+SETTINGS_FORGOTTEN = "{slug}'s settings forgotten from {path}"
+ONLY_SETTINGS_FORGOTTEN = (
+    "{slug} is not on this machine; its settings forgotten from {path}"
+)
+ADD_TRUST_GIVEN = "Claude Code trusts {path} now, and its worktrees with it"
+ADD_TRUST_ALREADY = "Claude Code trusts {path} already"
+ADD_TRUST_NOT_GIVEN = "not given: {why}"
+ADD_LEFT_TRUST = (
+    "Claude Code's trust of {path}: open Claude Code there once, and answer"
+    ' "Yes, I trust this folder"'
+)
+TRUST_WHY = {
+    "no configuration": "Claude Code has no configuration yet ({file})",
+    "unreadable": "Claude Code's configuration {file} is unreadable",
+    "lost": "Claude Code's configuration {file} was rewritten over it each time",
+}
+ADD_CI_TEMPLATE = (
+    "no workflow runs on pull requests: the welcome pull request brings a"
+    " template, {path}"
+)
+ADD_CI_NOT_ON_PULLS = (
+    "{path} does not run on pull requests: the merge queue needs it to"
+)
+ADD_LEFT_CI_ON_PULLS = "{path}: make it run on pull requests (on: pull_request)"
+ADD_LEFT_CI_TEMPLATE = "the CI template {path}: complete it with the project's checks"
+ADD_WELCOME_OPENED = "opened {url}: the merge queue takes it once its CI is green"
+ADD_WELCOME_OPEN = "already open: {url}"
+ADD_WELCOME_PUBLIC = (
+    "not opened: {repo} is public, and the welcome would publish the operator's"
+    " rulebook, skills and deny rules"
+)
+ADD_LEFT_PUBLIC = (
+    "the session guard, its rulebook and hook, the skills and the project file"
+    " of a public repository: by hand, nothing private in them"
+)
+ADD_LEFT_TOKEN = (
+    "the workers' token {path}: none — write a fine-grained token reaching {repo}"
+    " there, or the workers use the machine's gh login"
+)
+ADD_WELCOME_NOTHING = "nothing to bring: the repository has it all"
+ADD_WELCOME_FAILED = "failed: {error}"
+ADD_LEFT_WELCOME = "the welcome pull request: run again"
+WELCOME_TITLE = "Put this repository on the factory (tracerworks)"
+WELCOME_BODY_HEAD = (
+    "Opened by `tracerworks project add`: what a worker's session needs here."
+    " What the repository had is kept — the guard's code follows the tool's."
+)
+WELCOME_BODY_FILE = "- `{path}`: {how}"
+WELCOME_BODY_LEFT = "Left to do by hand:"
+WELCOME_ADDED = "added"
+WELCOME_UPDATED = "updated to the tool's"
+WELCOME_HOOK_ADDED = "the session guard's hook added, every other setting kept"
+WELCOME_BLOCK_ADDED = "the factory's block added at its end, the rest kept"
+WELCOME_CI_TEMPLATE = (
+    "a CI template (no workflow ran on pull requests): complete it with the"
+    " project's checks"
+)
+WELCOME_SETTINGS_ALONE = (
+    "{path} is not a JSON object of hooks: left as it is — add the session"
+    " guard's hook to it by hand"
+)
+FOLLOWED = (
+    "{slug}'s entry now names {path}, its repository's file ({written} is no"
+    " longer read)"
+)
+NOT_FOLLOWED = "{slug}'s entry left as it was: {error}"
+MACHINE_NOT_WRITTEN = "the machine file would not load, left as it was: {error}"
+LAST_PROJECT = "{slug} is the machine's last project: a machine serves one at least"
+WORKER_RUNNING = "{slug} has a worker running: {specs} — stop it first"
+ENTRY_NOT_FOUND = "no [[project]] table of {slug} in {file}: edit it by hand"
+PROJECT_REMOVED = (
+    "{slug} taken off {file}: its repository, its clone {clone}, its file"
+    " {project_file} and its history stay; tracerworks self-update drops its file"
+    " from the installed copy"
+)
+ACTIONS_ACCOUNT_UNSUPPORTED = (
+    "{account}'s Actions minutes not read: the billing token reads its own"
+    " account's — an organization's are not supported ({error})"
+)
+BASE_MERGE_ITSELF = "{path} is this machine's base itself: nothing to merge"
+BASE_MERGE_UNREADABLE = "{path}: not a history base that can be read ({error})"
+BASE_MERGED = "{path} merged into {base}: {rows} new rows ({tables})"
+BASE_MERGED_NOTHING = "{path} merged into {base}: nothing new"
+NO_CHANTIER = "{given!r} names no spec: <n> or <project>#<n>"
 ALREADY_STOPPED = "#{n} is already stopped; {saved}"
 UNSAVED = "#{n}: {saved}"
 DEAD_UNSAVED = (
@@ -316,12 +549,54 @@ STOPPED = "{window} stopped{kept}"
 # a stop with work left: `set-aside` brings it back before any new spec (#2118)
 STOP_SET_ASIDE = "to come back before any new spec, `tracerworks set-aside {n}`"
 DASHBOARD_ON = "dashboard on http://{host}:{port}/"
+#: a command of `serve` killed past its deadline (tracerworks-dev#44)
+COMMAND_TIMED_OUT = "timed out after {seconds:g} s: {command}"
+COMMAND_ABANDONED = "tracerworks: abandoned — {reason}"
+QUEUE_UNWATCHED = "tracerworks: the queue could not be checked — {reason}"
 SERVICE_FAILED = (
     "tracerworks installed ({current}), but the service {unit} could not be"
     " updated: {error}"
 )
 NOTHING = "nothing"
+#: The tool's installation, as the Delivered column names its deployment.
+INSTALLED = "installed"
 UPDATED = "tracerworks {before} → {current} ({base}), launcher {launcher}"
+UPDATED_MACHINE = (
+    "tracerworks: tool {tool_before} → {tool} ({tool_base} of {tool_repo}); {files};"
+    " launcher {launcher}"
+)
+UPDATED_FILE = "{slug}'s file {before} → {now} ({base} of {repo})"
+UPDATED_LISTED_FILE = (
+    "{slug}'s file {before} → the one listed, {path} (not in {base} of {repo} yet)"
+)
+LISTED_FILE = "the one listed"
+UPDATED_TOOL_AND_FILE = (
+    "tracerworks: tool {tool_before} → {tool} ({tool_base} of {tool_repo}),"
+    " project file {file_before} → {file} ({base} of {repo}), launcher {launcher}"
+)
+TOOL_REPO_MISSING = (
+    "[install] tool_repo_dir {path} is not there: clone the tool's repository"
+    " there, or take the key out to install from the served repository"
+)
+#: The web app (spec tracerworks-dev#123), built in the copy by self-update.
+APP_NOT_BUILT = (
+    "the web app could not be built, nothing was installed — {error}; {kept}"
+)
+#: No `npm` for an app to build (spec tracerworks-dev#137): said before
+#: anything is archived.
+NODE_MISSING = (
+    "the web app must be built and no npm was found, nothing was installed —"
+    " looked on the PATH ({path}), in [install] node_bin ({node_bin}) and in"
+    " fnm's {fnm}: set [install] node_bin in the machine file to the folder"
+    " that holds npm and node; {kept}"
+)
+NODE_BIN_UNSET = "not set"
+APP_KEPT = "tracerworks {current} stays installed"
+APP_NONE_KEPT = "no copy was installed before"
+APP_SAID = {
+    "built": "web app built, served under /app/",
+    "reused": "web app unchanged since the copy installed, served under /app/",
+}
 SERVICE_UNIT = "service {unit}: unit {how} ({path}), restarted if it was running"
 UNIT_WRITTEN = "written"
 UNIT_UNCHANGED = "unchanged"
@@ -348,6 +623,7 @@ ACTIVITY = "activity {ago}"
 PROVIDER = "provider {name}"
 NO_WORKER = "no worker"
 RUNNER_UNKNOWN = "runner {name} unknown"
+RUNNER_NONE = "no self-hosted runner"
 RUNNER_STATUS = "runner {name} {status}"
 RUNNER_ONLINE = "runner {name} online, {busy}"
 BUSY = "busy"
@@ -371,6 +647,15 @@ TO_CODEX = "Claude quota {used}/{cap}%{source}: cap reached, switching to Codex"
 CAP_AND_CLOSED = "Claude quota {used}/{cap}%{source}: cap reached and {closed}"
 SKIPPED_SPEC = "#{n}: {why}"
 NO_FREE_TICKET = "#{n}: no unblocked, free ticket"
+#: spec tracerworks-dev#75: a ticket of the spec, the head or another, waits
+#: for another chantier — the spec does not start before it
+TICKET_WAITS = "#{n}: its ticket #{ticket} waits for #{blocker} (spec #{spec})"
+TICKET_WAITS_FOR = "#{n}: its ticket #{ticket} waits for #{blocker}"
+TICKET_UNREADABLE = "#{n}: its ticket #{ticket} has a blocker GitHub cannot say"
+TWO_PARENTS = (
+    "#{n}: its tickets wait for two parent specs, #{spec} and #{other}:"
+    " one branch to start from"
+)
 NOT_A_WORKTREE = "{path} exists but is not a worktree of {repo}: to look at by hand"
 SEVERAL_BRANCHES = (
     "several branches for #{n} ({names}): which one to resume is a human decision"
@@ -473,6 +758,11 @@ ALERT_WAITING = (
     "#{issue} waiting for {operator} ({label}) for {minutes} min — {project}"
 )
 ALERT_ASKING = "#{spec} blocked for {minutes} min — {request} — {project}"
+ALERT_SESSION_TWICE = (
+    "#{spec}: its worker's session died twice — {first} then {second} UTC,"
+    " {minutes} min after its resume — {cause}; not resumed:"
+    " tracerworks start {spec} — {project}"
+)
 ALERT_PARKED_RED = "#{spec} parked for {minutes} min — {why} — {project}"
 CARD_PARKED_RED = "parked for {minutes} min — {why}"
 WAIT_LABELED = "#{spec} labeled {label}: {why}"
@@ -517,6 +807,42 @@ CONFLICT_TOLD = {
     " alert open",
 }
 CONFLICT_CLEARED = "PR #{pull}: mergeable again"
+FALSE_CONFLICT_MERGED = (
+    "PR #{pull}: head {head} in conflict for GitHub, clean for git ({bases} merge"
+    " bases) — the base merged by tracerworks, {merge} pushed (spec tracerworks-dev#95)"
+)
+FALSE_CONFLICT_ADVANCED = "PR #{pull}: worktree {path} brought to the merge"
+FALSE_CONFLICT_NOT_ADVANCED = (
+    "PR #{pull}: worktree {path} NOT brought to the merge ({why}) — its resume says it"
+)
+FALSE_CONFLICT_REFUSED = (
+    "PR #{pull}: the merge of the base on head {head} refused by the remote"
+    " (the branch moved) — next pass"
+)
+FALSE_CONFLICT_FAILED = (
+    "PR #{pull}: head {head} NOT merged by tracerworks ({error}) — its conflict"
+    " takes the path of before"
+)
+FALSE_CONFLICT_UNASKED = (
+    "PR #{pull}: head {head} not asked to git ({error}) — its conflict takes the"
+    " path of before, git asked again next pass"
+)
+FALSE_CONFLICT_NOT_SAID = "PR #{pull}: the base merged, the comment NOT posted: {error}"
+FALSE_CONFLICT_UNREAD = (
+    "PR #{pull}: its conflict not asked to git (the base unreadable): {error}"
+)
+#: Why a worktree did not follow, by `false_conflicts`' reason.
+FALSE_CONFLICT_WHY_NOT = {
+    "unreadable": "git cannot read it",
+    "not_on_head": "a commit not pushed, or another head",
+    "dirty": "files not committed",
+    "no_fast_forward": "no fast-forward",
+}
+#: The merge commit's message: the branch's history says why it is there.
+FALSE_CONFLICT_COMMIT = (
+    "Merge {base} into {branch}\n\n"
+    "tracerworks: a clean merge GitHub called a conflict ({bases} merge bases)."
+)
 MACHINE_RERUN_DONE = (
     "#{n}: PR #{pull} red without a failed test (a machine's) — failed runs of"
     " {sha} re-run once, its worker left asleep ({runs})"
@@ -601,6 +927,9 @@ ALERT_STRAY = (
     " the CI, the services and the workers: kill {pid} if nobody waits for it"
 )
 ALERT_RESOLVED = "✅ resolved: {text}"
+#: on a machine of several projects (spec tracerworks-dev#3), whose an alert is
+ALERT_OF_MACHINE = " — the machine"
+ALERT_OF_PROJECT = " — {project}"
 NO_TELEGRAM_TOKEN = "no Telegram token ({path})"
 TELEGRAM_UNREACHABLE = "Telegram unreachable ({kind})"
 TELEGRAM_REFUSED = "Telegram refused (HTTP {status}) {why}"
@@ -670,8 +999,12 @@ QUEUE_GONE_REASON = "closed, merged elsewhere, or its label taken off"
 QUEUE_LEFT = "merge queue: #{pull} left — {reason}"
 QUEUE_LIGHT_RED = "its light lane is red"
 QUEUE_CONFLICT = "a conflict with the base branch"
-QUEUE_FULL_RED = "the full suite is red: {jobs} ({url})"
-QUEUE_CODE_RED = "the full suite is red, a code red: {jobs} ({url})"
+# the queue's test that went red: the full suite, or the light lane that
+# rechecks a base moved by light pull requests (spec tracerworks-dev#69)
+QUEUE_SUITE_FULL = "full suite"
+QUEUE_SUITE_LIGHT = "light recheck"
+QUEUE_FULL_RED = "the {suite} is red: {jobs} ({url})"
+QUEUE_CODE_RED = "the {suite} is red, a code red: {jobs} ({url})"
 QUEUE_READMITTED = (
     "merge queue: #{pull} back at the head of the queue — its full suite's red"
     " on {sha} judged unrelated by its worker ({tests}, {url}): no rerun"
@@ -687,6 +1020,36 @@ QUEUE_TESTING = "merge queue: #{pull} in test ({url})"
 QUEUE_NO_RUN_YET = "its run not created yet"
 QUEUE_NO_RUN = "merge queue: #{pull} has no CI run on its head to rerun"
 QUEUE_MOVED = "merge queue: #{pull} tested again — the base moved by code ({sha})"
+# the base moved by light pull requests only (spec tracerworks-dev#69)
+QUEUE_MOVED_LIGHT = (
+    "merge queue: #{pull} rechecked by the light lane — the base moved by light"
+    " pull requests ({pulls}): branch updated with the base ({sha}), no second"
+    " full suite"
+)
+QUEUE_LIGHT_PUSHED = (
+    "merge queue: #{pull} tested again by the full suite — a push during its"
+    " light recheck ({sha})"
+)
+QUEUE_LIGHT_NOT_SAID = (
+    "merge queue: #{pull} rechecked by the light lane, not said on it: {error}"
+)
+QUEUE_MERGED_LIGHT = (
+    "merge queue: #{pull} merged — full suite green ({full}), then its light"
+    " lane green on the base moved by light pull requests ({url})"
+)
+QUEUE_LIGHT_REASON = (
+    "full suite green, then its light lane green on the base moved by light"
+    " pull requests"
+)
+#: GitHub keeps 140 characters of a status's description.
+QUEUE_STATUS_LIGHT = (
+    "Full suite green on {proved} (run {full}), light lane green on the base"
+    " at {sha} (run {light})"
+)
+QUEUE_VIEW_LIGHT = (
+    "merge queue: #{pull} rechecked by the light lane since {ago} — the base"
+    " moved by light pull requests ({pulls}); full suite green: {full} — {run}"
+)
 QUEUE_UNMERGEABLE = (
     "merge queue: #{pull} tested again — GitHub refused its merge, not"
     " mergeable: branch updated with the base ({sha})"
@@ -771,6 +1134,12 @@ FLAKY_SELF_CLOSED_SAID = "flaky test {test}: bug #{bug} closed ({days} days quie
 FLAKY_SELF_CLOSED_ELSEWHERE = (
     "flaky test {test}: bug #{bug} closed by somebody else — forgotten"
 )
+FLAKY_DUPLICATE = (
+    "Duplicate of #{bug}: one issue per flaky test (`{test}`); its failures"
+    " are followed there.\n\nClosed by tracerworks."
+)
+FLAKY_DUPLICATE_SAID = "flaky test {test}: bug #{bug} closed, a duplicate of #{kept}"
+FLAKY_DUPLICATE_FAILED = "flaky test {test}: duplicate bug #{bug} NOT closed: {error}"
 FLAKY_SELF_FAILED = "flaky test {test}: its bug NOT tended: {error}"
 FLAKY_SELF_UNREADABLE = "flaky tests' bugs: the history is unreadable: {error}"
 QUEUE_FLAKY_BUG = "merge queue: #{pull} — flaky test {test}: bug #{bug} opened"
@@ -781,10 +1150,10 @@ QUEUE_FLAKY_BUG_FAILED = (
     "merge queue: #{pull} — flaky test {test}: its bug NOT opened: {error}"
 )
 QUEUE_FULL_RED_AGAIN_FLAKY = (
-    "the full suite is red again after one rerun for flaky tests: {jobs} ({url})"
+    "the {suite} is red again after one rerun for flaky tests: {jobs} ({url})"
 )
 QUEUE_FULL_RED_AGAIN = (
-    "the full suite is red again after one rerun for the machine: {jobs} ({url})"
+    "the {suite} is red again after one rerun for the machine: {jobs} ({url})"
 )
 RED_WAITS_QUEUE = (
     "#{n}: PR #{pull} is red in the merge queue's test — the queue decides"
@@ -792,9 +1161,10 @@ RED_WAITS_QUEUE = (
 )
 QUEUE_UPDATE_LOST = "GitHub never pushed the branch's update"
 QUEUE_SKIPPED_NO_RUN = "merge queue: #{pull} skipped — no CI run on its head to rerun"
-# A light lane's green reused for the same code diff (#1844)
+# A light lane's green reused for the same code diff (#1844) or the same file
+# tree (spec tracerworks-dev#81): `rule` names it
 QUEUE_ENTERED_REUSED = (
-    "merge queue: #{pull} entered on the light lane of {sha} (same code diff)"
+    "merge queue: #{pull} entered on the light lane of {sha} ({rule})"
 )
 QUEUE_REUSE_UNREAD = "merge queue: #{pull} — reuse not judged: {why}"
 QUEUE_REPLACING = (
@@ -830,4 +1200,68 @@ QUEUE_CANCEL_NOT_SAID = (
 QUEUE_VIEW_CANCELLED = (
     "merge queue: #{pull} waiting — its run {url} cancelled {ago}:"
     " the queue reruns everything at its turn"
+)
+# Chained specs (spec tracerworks-dev#59, tracerworks-dev#62)
+CHAINED = (
+    "#{n}: chained on #{parent} — started from its branch {branch}"
+    " (PR #{pull} at {sha}, not merged yet)"
+)
+CHAIN_NOT_WRITTEN = "#{n}: its chain NOT written in the history: {error}"
+CHAIN_BASE = "{branch} at {sha}"
+# The merge queue's lock (spec tracerworks-dev#59, tracerworks-dev#60)
+QUEUE_HELD = (
+    "merge queue: #{pull} held — its head contains #{holder}'s {sha}:"
+    " waits for #{holder} to merge"
+)
+QUEUE_LOCK_UNREAD = "merge queue: #{pull} not moved — its lock not read: {error}"
+QUEUE_HELD_LEFT = "held by the lock: waits for {holders} to merge"
+QUEUE_HOLD_UNREAD = "merge queue: #{pull} still held for #{holder} — not read: {error}"
+QUEUE_HELD_UPDATED = (
+    "merge queue: #{pull} — #{holder} merged: branch updated with the base ({sha}),"
+    " released once GitHub pushes it"
+)
+QUEUE_HELD_UPDATING = (
+    "merge queue: #{pull} held — #{holder} merged, waiting for GitHub's update push"
+)
+QUEUE_RELEASED = "merge queue: #{pull} released — {why}"
+QUEUE_RELEASED_WHY = {
+    "updated": "#{holder} merged, its branch updated with the base: its light"
+    " lane decides, or an earlier head's green with the same files or code diff",
+    "merged": "#{holder} merged, its branch up to date with the base",
+    "conflict": "#{holder} merged, its update refused: a conflict with the base,"
+    " its worker's",
+    "update_lost": "#{holder} merged, GitHub never pushed its update",
+    "gone": "closed (it was held for #{holder})",
+    "reworked": "a new head since #{holder} closed without merge",
+}
+QUEUE_HELD_CLOSED = (
+    "merge queue: #{pull} still held — #{holder} closed without merge:"
+    " {label} on #{issue}"
+)
+QUEUE_HELD_CLOSED_NOT_SAID = (
+    "merge queue: #{pull} still held — #{holder} closed without merge, NOT said"
+    " (next pass): {error}"
+)
+QUEUE_VIEW_HELD = "merge queue: #{pull} held: waits for {holders} to merge"
+QUEUE_VIEW_HELD_CLOSED = (
+    "merge queue: #{pull} held: {holders} closed without merge — a human decides"
+)
+ALERT_HELD_CLOSED = (
+    "PR #{pull} held out of the merge queue: #{holder}, whose work it contains,"
+    " closed without merge — {label} on its spec — {project}"
+)
+ALERT_HELD_BOTH = (
+    "PR #{pull} and #{holder} contain each other: the merge queue holds both"
+    " — {project}"
+)
+
+# --- the state file's projects the machine does not serve (spec
+# tracerworks-dev#123) ---
+STATE_IGNORED_ONE = (
+    "{path}: settings of {slugs}, a project this machine does not serve,"
+    " ignored — tracerworks project remove {slug} forgets them"
+)
+STATE_IGNORED = (
+    "{path}: settings of {slugs}, projects this machine does not serve,"
+    " ignored — tracerworks project remove {slug} forgets each one's"
 )

@@ -1,0 +1,78 @@
+# `../project.toml` under a machine (`machine.toml`): its own keys only, the
+# machine's said once for every project.
+[github]
+repo = "owner/repo"
+ready_label = "ready-for-agent"
+launch_label = "to-launch"
+priority_label = "priority"
+star_label = "starred"
+progress_label = "in-progress"
+human_label = "needs-human"
+parent_keywords = ["Parent"]
+blocker_keywords = ["Dépend de", "Depends on", "Blocked by"]
+runner = "vps-1"
+deploy_workflow = "deploy.yml"
+operator_login = "operator-login"
+worker_logins = []
+
+[natures]
+spec = "spec"
+ticket = "ticket"
+bug = "bug"
+task = "task"
+idea = "idea"
+
+[git]
+repo_dir = "/home/dev/dev/widgets"
+remote = "origin"
+base_branch = "main"
+
+[workers]
+tmux_session = "widgets"
+window_prefix = "worker-"
+test_commands = ["node --test", "pytest"]
+worktree_root = "/home/dev/.agent-worktrees"
+branch_prefix = "agent/"
+shared_dirs = ["front/node_modules"]
+scratch_dir = ".tmp"
+disallowed_tools = ["mcp__database", "Read(~/corpus/**)"]
+guard_probe_tool = "mcp__forbidden_probe"
+model = "big"
+effort = "high"
+models = ["big", "small"]
+model_label_prefix = "llm-"
+effort_label_prefix = "thinking-"
+primer_rules = [
+    "TDD, preuves locales",
+    "un commit par ticket, poussé (git push -u origin {branch})",
+    "un mot-clé Closes par ticket",
+    "vrai arbitrage → needs-human",
+]
+
+[install]
+config_in_repo = "tracerworks.toml"
+
+[paths]
+cache_dir = "/nonexistent/cache"
+
+[quotas]
+budget_variable = "CI_GITHUB_BUDGET_LOW"
+
+[history]
+since = "2026-09-01"
+ci_workflow = "ci.yml"
+
+[merge_queue]
+testing_label = "merge-queue-testing"
+status_context = "merge-queue"
+nothing_check = "checks ("
+night_event = "workflow_dispatch"
+off_label = "hors-file"
+
+[waits]
+human_minutes = 30
+parked_red_minutes = 120
+memory_resume_mb = 1536
+permission_ask_minutes = 20
+permission_ask = ["dis[- ]moi de"]
+decision = ["needs-human"]

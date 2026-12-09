@@ -1,0 +1,32 @@
+# The CI of this repository, proposed by `tracerworks project add`: a template
+# to complete with the project's own checks. The merge queue merges a pull
+# request once this workflow is green on it, and reads its runs by this
+# file's name ([history] ci_workflow of tracerworks.toml).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [{{base_branch}}]
+  workflow_dispatch:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # What it recognizes; replace it with the real commands.
+      - name: tests
+        run: |
+          if [ -f Makefile ] && grep -q '^test:' Makefile; then
+            make test
+          elif [ -f package.json ]; then
+            npm ci && npm test
+          elif [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+            python -m pip install --quiet pytest
+            if [ -f requirements.txt ]; then python -m pip install --quiet -r requirements.txt; fi
+            python -m pytest -q || [ $? -eq 5 ]  # 5: no test collected yet
+          else
+            echo "no test command recognized: complete .github/workflows/ci.yml"
+          fi

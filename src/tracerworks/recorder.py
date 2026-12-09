@@ -6,7 +6,8 @@ dashboard or not; each source says when it is due:
 - every minute: the VPS (memory, CPU, disk), the Claude quota as the workers'
   status line last saw it, the issues waiting for the operator, the finished
   CI runs and their jobs, the merged pull requests (a deployment is a
-  successful run of the deployment workflow);
+  successful run of the deployment workflow) and which deployment put each
+  in prod (`prod.py`);
 - every 5 minutes: the VPS load the health log's 5-minute readings say
   (#2279: the CPU over the period, and each consumer's share of it);
 - every 15 minutes: the month's GitHub Actions minutes (read at most that
@@ -36,7 +37,7 @@ import re
 import sqlite3
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -45,8 +46,12 @@ from typing import IO, Any
 from tracerworks import (
     budget,
     conflicts,
+    installs,
     merge_queue,
     oom,
+    prod,
+    queue_lock,
+    session_death,
     store,
     texts,
     worktree_watch,
@@ -54,6 +59,7 @@ from tracerworks import (
 from tracerworks.alerts import (
     AlertError,
     Send,
+    Silence,
     conditions,
     muted,
     send_pending,
@@ -63,7 +69,7 @@ from tracerworks.alerts import (
 from tracerworks.backup import BackupError, due, take
 from tracerworks.cleanup import UNKNOWN, USAGE_MARKER
 from tracerworks.control import epoch, machine_of, read_json
-from tracerworks.conventions import Conventions
+from tracerworks.conventions import Conventions, Scopes
 from tracerworks.disk import filesystem
 from tracerworks.frontier import BodyRules
 from tracerworks.github import job_log
@@ -80,8 +86,7 @@ from tracerworks.quotas import (
 )
 from tracerworks.settings import Settings
 from tracerworks.snapshot import memory_total_mb
-from tracerworks.state_file import State, StateFileError
-from tracerworks.state_file import load as load_state
+from tracerworks.state_file import InForce, State, StateFileError, alerts_off, in_force
 from tracerworks.strays import Stray
 from tracerworks.usage import ChantierUsage
 from tracerworks.waits import specs_recorded, stale_parked
@@ -90,7 +95,10 @@ MINUTE = 60.0
 ACTIONS_EVERY = 15 * 60.0
 LOAD_EVERY = 5 * 60.0
 BACKFILL_RETRY = 3600.0
-LATEST = 100  # the newest runs and merged pull requests, read each minute
+LATEST = 100  # the newest runs, read each minute — the snapshot's very read
+#: The newest merged pull requests, read each minute (spec
+#: tracerworks-dev#117): a minute merges a few; the backfill reads the rest.
+LATEST_MERGED = 20
 BACKFILL_LIMIT = 10_000  # merged PRs listed by the backfill, from the project's start
 MAX_RUN_PAGES = 1000  # 100,000 runs: beyond, the backfill is refused, never cut
 #: The heading `usage_comment` writes: what the search finds (the marker is
@@ -344,8 +352,10 @@ def job_row(project: str, job: dict[str, Any]) -> Row:
     }
 
 
-def deployment_row(project: str, run: Row, deploy_workflow: str) -> Row | None:
+def deployment_row(project: str, run: Row, deploy_workflow: str | None) -> Row | None:
     path = str(run["workflow_path"])
+    if deploy_workflow is None:
+        return None  # its deployment is not a workflow's (spec tracerworks-dev#38)
     if run["conclusion"] != "success" or run["finished_at"] is None:
         return None
     if path != deploy_workflow and not path.endswith(f"/{deploy_workflow}"):
@@ -460,9 +470,16 @@ def merged_rows(
                 "additions": _count(pull.get("additions")),
                 "deletions": _count(pull.get("deletions")),
                 "closed_issues": len(closing) if isinstance(closing, list) else None,
+                "merge_commit": _oid(pull.get("mergeCommit")),
             }
         )
     return rows
+
+
+def _oid(commit: object) -> str | None:
+    """The merge commit GitHub gave (spec tracerworks-dev#38), or None."""
+    oid = commit.get("oid") if isinstance(commit, dict) else None
+    return oid if isinstance(oid, str) and oid else None
 
 
 def _count(value: object) -> int | None:
@@ -477,7 +494,7 @@ def _merged(runner: Runner, repo: str, limit: int) -> list[dict[str, Any]] | Non
             "gh", "pr", "list", "-R", repo, "--state", "merged",
             "--limit", str(limit),
             "--json", "number,title,headRefName,createdAt,mergedAt,url,"
-            "additions,deletions,changedFiles,closingIssuesReferences",
+            "additions,deletions,changedFiles,closingIssuesReferences,mergeCommit",
         ],
     )  # fmt: skip
     return payload if isinstance(payload, list) else None
@@ -790,10 +807,31 @@ class Recorder:
         resting: Callable[[], set[int] | None] | None = None,
         asking: Callable[[], dict[int, str] | None] | None = None,
         strays: Callable[[], list[Stray] | None] | None = None,
+        scopes: Scopes | None = None,
+        machine: bool = True,
+        actions_cache: Path | None = None,
+        repos: Mapping[str, str] | None = None,
     ) -> None:
+        """On a machine of several projects (spec tracerworks-dev#3), one
+        recorder per project: `machine`, the one that also records the
+        machine's sources — its VPS, Claude quota, load, OOM kills, nightly
+        copy and alerts —; `actions_cache`, its account's Actions minutes
+        shared by the projects of that account: read once."""
         self._settings = settings
+        self._machine = machine
+        # each project's repository by its slug: an OOM kill in a worker's
+        # scope is its project's
+        self._repos = dict(repos or {settings.slug: settings.github_repo})
+        self._owners = {repo.split("/", 1)[0] for repo in self._repos.values()}
+        self._actions_cache = actions_cache or settings.cache_dir / "actions-quota.json"
+        # every project's workers' scopes on the machine (spec
+        # tracerworks-dev#3); None: its project's alone
+        self._scopes = scopes or Scopes.alone(settings.conventions, settings.slug)
         self._runner = runner
         self._clock = clock
+        # the main clone where a merge is looked for in a deployment (spec
+        # tracerworks-dev#38): one, so that a missing commit is fetched rarely
+        self._clone = prod.Clone(runner, settings.repo_dir, settings.remote)
         self._stat = stat
         self._billing = billing
         self._err = err if err is not None else sys.stderr
@@ -829,7 +867,8 @@ class Recorder:
 
     def tick(self) -> None:
         now = self._clock()
-        self._backup(now)
+        if self._machine:
+            self._backup(now)
         if self._minute_at is None or now - self._minute_at >= MINUTE:
             self._minute_at = now
             try:
@@ -870,24 +909,31 @@ class Recorder:
         """One turn of every due source: rows written, or why not."""
         report: dict[str, int | str] = {}
         with closing(store.connect(self._settings.history_db)) as db:
-            sources: list[tuple[str, Callable[[], int | str]]] = [
+            machine: list[tuple[str, Callable[[], int | str]]] = [
                 ("vps", lambda: self._vps(db, now)),
                 ("claude_quota", lambda: self._claude(db, now)),
+            ]
+            sources: list[tuple[str, Callable[[], int | str]]] = [
+                *(machine if self._machine else []),
                 ("needs_human", lambda: self._needs_human(db, now)),
                 ("ci", lambda: self._ci(db)),
-                ("pull_merged", lambda: self._pulls(db, LATEST)),
+                ("pull_merged", lambda: self._pulls(db, LATEST_MERGED)),
+                *self._prod(db),
                 ("tests", lambda: self._quality(db, now, record_test_failures)),
                 ("branch_files", lambda: self._branches(db, now)),
                 ("specs", lambda: record_specs(db, self._runner, self._project, BATCH)),
             ]
-            if self._load_at is None or now - self._load_at >= LOAD_EVERY:
+            if self._machine and (
+                self._load_at is None or now - self._load_at >= LOAD_EVERY
+            ):
                 self._load_at = now
                 sources.append(("vps_load", lambda: self._load(db)))
             if self._actions_at is None or now - self._actions_at >= ACTIONS_EVERY:
                 self._actions_at = now
                 sources.append(("actions", lambda: self._actions(db, now)))
                 sources.append(("ci_budget", lambda: self._budget(now)))
-                sources.append(("oom", lambda: self._oom(db, now)))
+                if self._machine:
+                    sources.append(("oom", lambda: self._oom(db, now)))
             # last: the alerts read what this turn just wrote
             sources.append(("alerts", lambda: self._alerts(db, now)))
             for name, read in sources:
@@ -910,16 +956,31 @@ class Recorder:
         print(said, file=self._err, flush=True)
 
     def _state(self) -> State:
-        """The operator's state file, read again; one it cannot trust is said
+        return self._reading().state
+
+    def _reading(self) -> InForce:
+        """The operator's state file, read again as every reader reads it
+        (`in_force`, spec tracerworks-dev#123); one it cannot trust is said
         (`state` in the journal, once) and its defaults hold: every alert on
         and sent, the worker token's included, the project file's minutes."""
         try:
-            state = load_state(self._settings.state_file)
+            reading = in_force(self._settings.state_file, self._repos)
         except (OSError, StateFileError) as exc:
             self._say("state", str(exc))
-            return State()
+            return InForce(State())
         self._say("state", 0)
-        return state
+        return reading
+
+    def silence(self, state: State) -> Silence:
+        """The alerts not sent (#2193): every one with Telegram off; else the
+        machine's families switched off, and each project's chantiers' as
+        its page sets them (spec tracerworks-dev#123)."""
+        if not state.alerts_telegram:
+            return Silence(muted(False, state.alerts_off))
+        return Silence(
+            state.alerts_off,
+            {repo: alerts_off(state, slug) for slug, repo in self._repos.items()},
+        )
 
     # each source --------------------------------------------------------------------
 
@@ -946,9 +1007,12 @@ class Recorder:
         return store.insert(db, "vps_load", read)
 
     def _oom(self, db: sqlite3.Connection, now: float) -> int | str:
-        rows = oom.read(self._runner, now, self._settings.conventions.unit_prefix)
+        rows = oom.read(self._runner, now, *self._scopes.unit_prefixes)
         if rows is None:
             return texts.OOM_UNREADABLE
+        for row in rows:
+            scope = self._scopes.of(f"/{row['unit']}")
+            row["project"] = self._repos.get(scope.slug) if scope else None
         return store.insert(db, "oom_kill", rows)
 
     def _claude(self, db: sqlite3.Connection, now: float) -> int | str:
@@ -960,14 +1024,14 @@ class Recorder:
 
     def _actions(self, db: sqlite3.Connection, now: float) -> int | str:
         settings = self._settings
-        account = settings.github_repo.split("/", 1)[0]
+        account = settings.owner
         read = actions_quota(
             settings.billing_token_file,
             account,
             # the Settings tab's (#2192), read again each time: the gauge, the
             # samples and the CI net follow it without a restart
             included_minutes(settings, self._state()),
-            settings.cache_dir / "actions-quota.json",
+            self._actions_cache,
             now,
             self._billing,
         )
@@ -1042,7 +1106,29 @@ class Recorder:
                 " WHERE project = ? AND number = ? AND changed_files IS NULL",
                 (*(row[k] for k in store.PULL_SIZE), row["project"], row["number"]),
             )
+            # recorded before its merge commit was (spec tracerworks-dev#38)
+            db.execute(
+                "UPDATE pull_merged SET merge_commit = ?"
+                " WHERE project = ? AND number = ? AND merge_commit IS NULL",
+                (row["merge_commit"], row["project"], row["number"]),
+            )
         return added
+
+    def _prod(
+        self, db: sqlite3.Connection
+    ) -> list[tuple[str, Callable[[], int | str]]]:
+        """What a deployment of the project is (spec tracerworks-dev#38): the
+        tool's installations read first; then, after the deployments and the
+        merges, which one put each merge in prod. Nothing without prod."""
+        settings = self._settings
+        if not settings.has_prod:
+            return []
+        judged = ("prod", lambda: prod.settle(db, self._project, self._clone))
+        if settings.deploys == "workflow":
+            return [judged]
+        read = ("installs", lambda: installs.record(db, self._project,
+                                                    settings.install_dir))  # fmt: skip
+        return [read, judged]
 
     @property
     def _project(self) -> str:
@@ -1060,7 +1146,10 @@ class Recorder:
         return record_branch_files(db, self._runner, self._settings, now, BATCH)
 
     def _alerts(self, db: sqlite3.Connection, now: float) -> int:
-        settings = self._settings
+        # its project's settings in force, read again each minute (spec
+        # tracerworks-dev#123): its waits, its alert families
+        reading = self._reading()
+        settings = reading.of(self._settings)
         try:
             send: Send | None = self._sender()
         except AlertError as exc:
@@ -1080,7 +1169,11 @@ class Recorder:
             blocked=self._blocked,
             asking=prompts,
             budget_variable=settings.budget_variable,
-            strays=self._read_strays(),
+            strays=self._read_strays() if self._machine else None,
+            machine=self._machine,
+            named=len(self._scopes.projects) > 1,
+            # its owner's minutes, when the machine has several accounts
+            account=settings.owner if len(self._owners) > 1 else None,
             worker_token_file=settings.worker_token_file,
             # parked red past its deadline (#1730), from the chantiers' history
             stale_parked=stale_parked(
@@ -1096,10 +1189,14 @@ class Recorder:
             vanished=worktree_watch.vanished(db, settings.github_repo, now),
             # a green pull request the queue could not merge (#2156), for a day
             merge_failed=merge_queue.merge_failures(db, settings.github_repo, now),
+            # a worker's session dead twice, not resumed (spec tracerworks-dev#24)
+            twice=session_death.twice_in(db, settings.github_repo, settings.waits),
+            # a pull request the queue's lock holds for a human (spec
+            # tracerworks-dev#59)
+            held=queue_lock.alerts(db, settings.github_repo),
         )
-        # the Settings tab's switches (#2193), read again each minute
-        state = self._state()
-        silent = muted(state.alerts_telegram, state.alerts_off)
+        # the Settings' switches (#2193), read again each minute
+        silent = self.silence(reading.state)
         with transaction(db):
             step(db, alarming, known, now, silent)
         return len(send_pending(db, now, send, silent))
@@ -1150,9 +1247,17 @@ class Recorder:
             "chantier": lambda db: self._backfill_chantiers(db, since),
             "health_log": self._backfill_health,
         }
+        if not self._machine:  # the machine's journal: its recorder's alone
+            del parts["health_log"]
+        repo = self._settings.github_repo
         report: dict[str, int | str] = {}
         with closing(store.connect(self._settings.history_db)) as db:
-            done = {name for (name,) in db.execute("SELECT name FROM backfill")}
+            done = {
+                name
+                for (name,) in db.execute(
+                    "SELECT name FROM backfill WHERE project = ?", (repo,)
+                )
+            }
             for name, part in parts.items():
                 if name in done:
                     continue
@@ -1166,6 +1271,7 @@ class Recorder:
                         "backfill",
                         [
                             {
+                                "project": repo,
                                 "name": name,
                                 "done_at": int(self._clock()),
                                 "rows": report[name],

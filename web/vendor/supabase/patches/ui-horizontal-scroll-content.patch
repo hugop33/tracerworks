@@ -1,0 +1,37 @@
+--- a/packages/ui/src/components/hooks/use-horizontal-scroll.ts
++++ b/packages/ui/src/components/hooks/use-horizontal-scroll.ts
+@@ -24,24 +24,23 @@
+       }
+     }
+ 
+-    const handleScroll = () => {
+-      if (hasHorizontalScroll) {
+-        const canScrollLeft = element.scrollLeft > 0
+-        const canScrollRight = element.scrollLeft < element.scrollWidth - element.clientWidth
+-        setCanScrollLeft(canScrollLeft)
+-        setCanScrollRight(canScrollRight)
+-      }
+-    }
++    // Local patch (ui-horizontal-scroll-content.patch): the table's rows
++    // arrive after the mount (a screen reads, then fills): watch the content's
++    // size too, not only the window's, and read the scroll afresh each time.
++    const observer = new ResizeObserver(checkScroll)
++    observer.observe(element)
++    if (element.firstElementChild) observer.observe(element.firstElementChild)
+ 
+     checkScroll()
+-    element.addEventListener('scroll', handleScroll)
++    element.addEventListener('scroll', checkScroll)
+     window.addEventListener('resize', checkScroll)
+ 
+     return () => {
+-      element.removeEventListener('scroll', handleScroll)
++      observer.disconnect()
++      element.removeEventListener('scroll', checkScroll)
+       window.removeEventListener('resize', checkScroll)
+     }
+-  }, [ref, hasHorizontalScroll])
++  }, [ref])
+ 
+   return { hasHorizontalScroll, canScrollLeft, canScrollRight }
+ }

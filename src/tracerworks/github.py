@@ -7,10 +7,11 @@ project file: nothing depends on the directory `gh` runs in.
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import quote
 
 from tracerworks import texts
 from tracerworks.process import CommandError, Result, Runner, checked
@@ -18,9 +19,8 @@ from tracerworks.process import CommandError, Result, Runner, checked
 #: The author is read too (#1529): only a trusted login's issue is a spec or
 #: a ticket.
 ISSUE_FIELDS = "number,title,body,labels,assignees,author"
-#: The dashboard also dates them: specs created, tickets closed (#811).
+#: The dashboard also dates the open ones: specs created (#811).
 OPEN_FIELDS = f"{ISSUE_FIELDS},createdAt"
-CLOSED_FIELDS = f"{ISSUE_FIELDS},closedAt"
 
 
 def job_log(run: Runner, repo: str, job: int) -> Result:
@@ -40,11 +40,15 @@ def job_log(run: Runner, repo: str, job: int) -> Result:
 class RunnerStatus:
     name: str
     status: (
-        str  # online | offline | unknown (GitHub could not be read, or no such runner)
+        # online | offline | unknown (GitHub could not be read, or no such
+        # runner) | none (the project names no runner: its CI runs elsewhere)
+        str
     )
     busy: bool | None
 
     def describe(self) -> str:
+        if self.status == "none":
+            return texts.RUNNER_NONE
         if self.status == "unknown":
             return texts.RUNNER_UNKNOWN.format(name=self.name)
         if self.status != "online":
@@ -60,7 +64,9 @@ def parse_runners(payload: str, name: str) -> RunnerStatus:
     any is online; a listed runner GitHub does not know (not registered yet,
     or retired) is ignored — but none known at all is « unknown ».
     """
-    names = {part.strip() for part in name.split(",") if part.strip()}
+    names = _runner_names(name)
+    if not names:
+        return RunnerStatus(name, "none", None)
     try:
         runners = json.loads(payload)["runners"]
     except (ValueError, KeyError, TypeError):
@@ -74,7 +80,15 @@ def parse_runners(payload: str, name: str) -> RunnerStatus:
     return RunnerStatus(name, "online", any(bool(r.get("busy")) for r in online))
 
 
+def _runner_names(name: str) -> set[str]:
+    return {part.strip() for part in name.split(",") if part.strip()}
+
+
 def runner_status(run: Runner, name: str, repo: str) -> RunnerStatus:
+    """None named (a CI on GitHub's machines): « none », and GitHub is not
+    asked — no runner shares the machine, so none can raise its floor."""
+    if not _runner_names(name):
+        return RunnerStatus(name, "none", None)
     result = run(["gh", "api", f"repos/{repo}/actions/runners"])
     if not result.ok:
         return RunnerStatus(name, "unknown", None)
@@ -144,6 +158,29 @@ def open_issues_payload(run: Runner, repo: str, fields: str = ISSUE_FIELDS) -> s
     )
 
 
+#: The numbers of a REST issue list, its pull requests left out.
+_NUMBERS = "[.[] | select(.pull_request | not) | .number]"
+
+
+def labelled_issues(
+    run: Runner, repo: str, labels: Iterable[str], etag: str | None
+) -> tuple[str, frozenset[int]] | None:
+    """The open issues carrying all `labels`, with the answer's ETag; None:
+    unchanged since `etag` — a 304, which costs no quota and which `gh`
+    exits 1 on (spec tracerworks-dev#176)."""
+    named = quote(",".join(sorted(labels)), safe=",")
+    path = f"repos/{repo}/issues?state=open&labels={named}&per_page=100"
+    known = ["-H", f"If-None-Match: {etag}"] if etag else []
+    result = run(["gh", "api", "-i", path, "--jq", _NUMBERS, *known])
+    head, _, body = result.stdout.replace("\r\n", "\n").partition("\n\n")
+    status, *lines = head.splitlines() or [""]
+    if status.split()[1:2] == ["304"]:
+        return None
+    checked(result, "gh api issues")
+    headers = {k.lower(): v.strip() for k, _, v in (h.partition(":") for h in lines)}
+    return headers["etag"], frozenset(json.loads(body))
+
+
 def is_blocked(run: Runner, repo: str, ticket: int, unlisted: list[int]) -> bool:
     """What the open-issue list cannot tell: native dependencies, and the state
     of blockers that are not in it (a PR, a typo, an issue past the list's
@@ -159,11 +196,14 @@ def is_blocked(run: Runner, repo: str, ticket: int, unlisted: list[int]) -> bool
     )
     if not (native.ok and native.stdout.strip() == "0"):
         return True
-    for blocker in unlisted:
-        state = run(["gh", "api", f"repos/{repo}/issues/{blocker}", "--jq", ".state"])
-        if not (state.ok and state.stdout.strip() == "closed"):
-            return True
-    return False
+    return any(not is_closed(run, repo, blocker) for blocker in unlisted)
+
+
+def is_closed(run: Runner, repo: str, number: int) -> bool:
+    """Whether GitHub says an issue (or a pull request) is closed — a failed
+    read is « not closed »."""
+    state = run(["gh", "api", f"repos/{repo}/issues/{number}", "--jq", ".state"])
+    return state.ok and state.stdout.strip() == "closed"
 
 
 #: Closed issues read per snapshot. A list this long may be missing some: the
@@ -195,7 +235,7 @@ def closed_issues_payload(
             str(CLOSED_LIMIT),
             *search,
             "--json",
-            CLOSED_FIELDS,
+            ISSUE_FIELDS,
         ]
     )
     return result.stdout if result.ok else None

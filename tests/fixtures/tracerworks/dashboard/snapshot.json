@@ -111,15 +111,13 @@
 "number": 658,
 "title": "Import 1/2 — Import widgets from a spreadsheet",
 "status": "todo",
-"excerpt": "A small change that removes a recurring support question.",
-"closed_at": null
+"excerpt": "A small change that removes a recurring support question."
 },
 {
 "number": 659,
 "title": "Export 2/2 — Export the catalogue as CSV",
 "status": "todo",
-"excerpt": "The current behaviour surprises people: it should do what the screen says.",
-"closed_at": null
+"excerpt": "The current behaviour surprises people: it should do what the screen says."
 }
 ],
 "done": 0,
@@ -141,15 +139,13 @@
 "number": 656,
 "title": "Retry 1/2 — Retry a failed webhook",
 "status": "todo",
-"excerpt": "The current behaviour surprises people: it should do what the screen says.",
-"closed_at": null
+"excerpt": "The current behaviour surprises people: it should do what the screen says."
 },
 {
 "number": 657,
 "title": "Invite 2/2 — Invite a teammate by link",
 "status": "todo",
-"excerpt": "A small change that removes a recurring support question.",
-"closed_at": null
+"excerpt": "A small change that removes a recurring support question."
 }
 ],
 "done": 0,
@@ -908,43 +904,5 @@
 "url": "https://github.com/acme/widgets/pull/855",
 "at": 1790845229
 }
-],
-"events": [
-{
-"kind": "spec_created",
-"number": 865,
-"title": "Factory — Keyboard shortcuts in the editor",
-"url": "https://github.com/acme/widgets/issues/865",
-"at": 1790856856
-},
-{
-"kind": "spec_created",
-"number": 864,
-"title": "Factory — Translate the onboarding",
-"url": "https://github.com/acme/widgets/issues/864",
-"at": 1790856292
-},
-{
-"kind": "merged",
-"number": 863,
-"title": "Factory — Two-step sign-in (#862)",
-"url": "https://github.com/acme/widgets/pull/863",
-"at": 1790855901
-},
-{
-"kind": "merged",
-"number": 858,
-"title": "Weekly digest email",
-"url": "https://github.com/acme/widgets/pull/858",
-"at": 1790852551
-},
-{
-"kind": "ticket_closed",
-"number": 860,
-"title": "Factory — Undo a deleted widget",
-"url": "https://github.com/acme/widgets/issues/860",
-"at": 1790851512
-}
-],
-"events_unknown": []
+]
 }

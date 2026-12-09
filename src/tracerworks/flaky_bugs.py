@@ -9,8 +9,10 @@ closes by itself (#2206):
 
 - a test recognised flaky `flaky_bug_times` times within `flaky_bug_days`
   opens ONE issue `bug` in its name, with its runs, its rules and the rule
-  « fix it at its cause, never rerun » — or adopts the open `bug` whose title
-  names it already (the merge queue's, #2130): never two;
+  « fix it at its cause, never rerun » — or adopts the oldest open `bug`
+  whose title names it already (the merge queue's, #2130): never two
+  (`flaky_titles`: the whole id, spaces included, tracerworks-dev#99);
+- two open bugs naming one test are closed onto the oldest, with a comment;
 - each new failure of it comments that issue;
 - `flaky_bug_close_days` without a failure close it, with a comment.
 
@@ -24,11 +26,11 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
-from tracerworks import store, texts
+from tracerworks import flaky_titles, store, texts
 from tracerworks.process import CommandError
 from tracerworks.quality import SAME_COMMIT, TWO_PULLS, Failure, flaky_failures
 from tracerworks.settings import Settings
@@ -130,12 +132,6 @@ def runs(failures: Sequence[Failure]) -> str:
     )
 
 
-def title_names(test: str, title: str) -> bool:
-    """Whether a bug's title names `test`: its id, or its function's name."""
-    words = {w.strip("`'\"(),.:;!?") for w in title.split()} | set(title.split())
-    return bool({test, test.split("::")[-1].split("[", 1)[0]} & words)
-
-
 def tend(
     gh: Issues, settings: Settings, now: float, rule: Thresholds | None = None
 ) -> list[str]:
@@ -152,10 +148,15 @@ def tend(
         actions = decide(failures, tracked, now, rule)
         said: list[str] = []
         bugs: list[tuple[int, str]] | None = None
+        merged: dict[int, int] = {}  # a duplicate closed: the bug kept
         for action in actions:
             try:
                 if bugs is None:
                     bugs = gh.open_bugs()
+                    tests = {*failures, *tracked}
+                    said += _close_duplicates(gh, db, project, bugs, tests, merged)
+                if action.issue in merged:
+                    action = replace(action, issue=merged[action.issue])
                 if action.issue is not None and action.issue not in {
                     number for number, _ in bugs
                 }:
@@ -219,11 +220,49 @@ def tend(
     return said
 
 
+def _close_duplicates(
+    gh: Issues,
+    db: sqlite3.Connection,
+    project: str,
+    bugs: list[tuple[int, str]],
+    tests: set[str],
+    merged: dict[int, int],
+) -> list[str]:
+    """One open bug per test (tracerworks-dev#99): the open bugs naming the
+    same test — a test of the history, or the one a title the factory wrote
+    names — by its whole id (`names_by_id`) are closed onto the oldest, with
+    a comment; its record repointed.
+    Closed, a duplicate leaves `bugs`: once. A refusal is said, and the next
+    pass that reads the bugs tries again."""
+    said: list[str] = []
+    titled = {t for _, title in bugs if (t := flaky_titles.titled(title))}
+    for test in sorted(tests | titled):
+        group = sorted(n for n, title in bugs if flaky_titles.names_by_id(test, title))
+        for duplicate in group[1:]:
+            kept = group[0]
+            try:
+                gh.close_issue(
+                    duplicate, texts.FLAKY_DUPLICATE.format(test=test, bug=kept)
+                )
+            except CommandError as exc:
+                failed = texts.FLAKY_DUPLICATE_FAILED
+                said.append(failed.format(test=test, bug=duplicate, error=exc))
+                continue
+            merged[duplicate] = kept
+            bugs[:] = [b for b in bugs if b[0] != duplicate]
+            _repoint(db, project, test, duplicate, kept)
+            said.append(
+                texts.FLAKY_DUPLICATE_SAID.format(test=test, bug=duplicate, kept=kept)
+            )
+    return said
+
+
 def _open(
     gh: Issues, bugs: list[tuple[int, str]], action: Action, rule: Thresholds
 ) -> int:
-    """The open `bug` naming the test, adopted and commented; else a new one."""
-    found = next((n for n, title in bugs if title_names(action.test, title)), None)
+    """The oldest open `bug` naming the test, adopted and commented; else a
+    new one."""
+    found = flaky_titles.oldest(action.test, bugs)
     if found is not None:
         gh.comment_issue(
             found,
@@ -241,6 +280,17 @@ def _open(
     issue = gh.open_bug(title, body)
     bugs.append((issue, title))
     return issue
+
+
+def _repoint(
+    db: sqlite3.Connection, project: str, test: str, duplicate: int, kept: int
+) -> None:
+    with transaction(db):
+        db.execute(
+            "UPDATE flaky_bug SET issue = ? WHERE project = ? AND test = ?"
+            " AND issue = ?",
+            (kept, project, test, duplicate),
+        )
 
 
 def _forget(db: sqlite3.Connection, project: str, test: str) -> None:

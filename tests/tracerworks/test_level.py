@@ -539,25 +539,6 @@ def test_a_base_of_before_gains_the_columns_and_a_finished_chantier_fills_them(
 # --- after the review ----------------------------------------------------------------
 
 
-def test_the_relauncher_s_history_still_reads_a_launch_naming_its_level(
-    tmp_path: Path,
-) -> None:
-    """The journal's « launched » line names the level since #2251: the
-    dashboard's history must still see the launch."""
-    from tracerworks import texts
-    from tracerworks.history import launches
-
-    journal = tmp_path / "next.log"
-    line = texts.LAUNCHED.format(
-        window="worker-620", provider="claude", level=choose([], RULES).describe()
-    )
-    journal.write_text(f"--- 2026-09-26T03:05:00+00:00\n{line}\n", encoding="utf-8")
-
-    found = launches(journal, lambda w: int(w.split("-")[1]))
-
-    assert found is not None and [spec for spec, _ in found] == [620]
-
-
 def test_a_resume_whose_labels_cannot_be_read_starts_at_the_default_said(
     tmp_path: Path, launched: list[tuple[int, str, str]]
 ) -> None:

@@ -14,11 +14,23 @@ import io
 import json
 import os
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from tests.tracerworks.fakes import TMUX, FakeRunner, answer_job_log, fixture, target
+from tests.tracerworks.fakes import (
+    CLONE,
+    GIT_MERGE,
+    TMUX,
+    FakeRunner,
+    answer_job_log,
+    fixture,
+    git_judges,
+    recorded_settings,
+    target,
+)
+from tests.tracerworks.queue_world import hold
 from tests.tracerworks.test_clean import (
     GREEN,
     HEAD,
@@ -40,7 +52,7 @@ from tests.tracerworks.test_start_stop import (
     make_env,
     world,
 )
-from tracerworks import parking
+from tracerworks import parking, store
 from tracerworks.cleanup import RED_MARKER, Checks
 from tracerworks.cli import EXIT_OK, EXIT_REFUSED, Env, run
 from tracerworks.process import Result
@@ -304,11 +316,13 @@ def test_a_red_after_a_bad_close_resumes_the_worker(
 
 
 def resume_world(tmp_path: Path) -> tuple[FakeRunner, Env, io.StringIO, io.StringIO]:
-    """No window; #520 parked on PR #720 (session SESSION); FACTORY queued."""
+    """No window; #520 parked on PR #720 (session SESSION); FACTORY queued.
+    A conflict GitHub says is a real one for git (spec tracerworks-dev#95)."""
     fake = world(tmp_path)
     gh_lists(fake, FACTORY)
     issue_answer(fake, 565, "Spec — Factory V1 : tracerworks")
     git_repo_answers(fake)
+    git_judges(fake, HEAD)
     fake.answer(*TMUX, "new-window", prefix=True)
     env, out, err = make_env(fake, tmp_path)
     env = calm(fake, tmp_path, env)
@@ -426,6 +440,57 @@ def test_a_conflict_resumes_the_parked_session(
     assert "attends sa fin" not in reason
 
 
+def test_a_conflict_git_merges_is_merged_by_tracerworks_never_resumed(
+    tmp_path: Path, launched: list[tuple[int, str, str]]
+) -> None:
+    """Spec tracerworks-dev#95, the case of 01/12 (#2900): parked, its pull
+    request `CONFLICTING` for GitHub, merged by git — tracerworks pushes the
+    merge, brings the worktree to it, and resumes no one."""
+    fake, env, out, err = resume_world(tmp_path)
+    answer_state(fake, 720, [], mergeable="CONFLICTING")
+    worktree = tmp_path / "wt" / "520"
+    git_judges(fake, HEAD, conflict=False, worktree=worktree)
+    fake.answer("gh", "pr", "comment", prefix=True)
+
+    assert run(env, ["start-next"]) == EXIT_OK, err.getvalue()
+
+    assert resumed_argv(fake) == []
+    [push] = fake.ran("git", "-C", CLONE, "push")
+    assert push.argv[-1] == f"{GIT_MERGE}:refs/heads/agent/520-dashboard"
+    assert "--force" not in push.argv
+    assert fake.ran("git", "-C", str(worktree), "merge", "--ff-only")
+    said = out.getvalue()
+    assert "PR #720: head ccccccc in conflict for GitHub, clean for git" in said
+    assert f"PR #720: worktree {worktree} brought to the merge" in said
+    [comment] = fake.ran("gh", "pr", "comment")
+    assert comment.argv[3] == "720"
+
+
+def test_a_resume_after_a_merge_its_worktree_could_not_follow_says_it(
+    tmp_path: Path, launched: list[tuple[int, str, str]]
+) -> None:
+    """The merge pushed, the worktree left behind (a file not committed),
+    then a red on the merge: the resume tells the worker to take it."""
+    fake, env, _, err = resume_world(tmp_path)
+    with closing(store.connect(env.settings.history_db)) as db:
+        db.execute(
+            "INSERT INTO false_conflict (project, pull, head, at, outcome, merge,"
+            " bases, advanced, why) VALUES ('owner/repo', 720, ?, 0, 'merged', ?,"
+            " 2, 0, 'dirty')",
+            ("d" * 40, HEAD),
+        )
+    answer_state(fake, 720, RED)
+
+    assert run(env, ["start-next"]) == EXIT_OK, err.getvalue()
+
+    assert len(resumed_argv(fake)) == 1
+    reason = (tmp_path / "wt" / ".primers" / "520-resume.md").read_text()
+    assert (
+        "tracerworks a fusionné origin/main dans ta branche (commit ccccccc" in reason
+    )
+    assert "(des fichiers non commités) : intègre ce commit (git pull)" in reason
+
+
 def motive(red: bool, conflict: bool) -> parking.PullState:
     return parking.PullState(
         number=1996,
@@ -515,6 +580,69 @@ def test_a_pull_request_the_queue_sent_back_resumes_its_worker_told_so(
     assert "Ne pose pas `merge-queue-testing`" in reason
     if mergeable == "CONFLICTING":
         assert "la PR est en conflit avec origin/main" in reason
+
+
+# --- a chantier the merge queue's lock holds (spec tracerworks-dev#59) ---------- #
+
+
+def test_a_held_worker_at_rest_gives_its_session_back(
+    tmp_path: Path, transcripts: Path
+) -> None:
+    """Its pull request green, held for #612: it only waits for a merge."""
+    fake = clean_world(tmp_path)
+    waiting_501(fake, tmp_path, pull=619)
+    hold(recorded_settings(tmp_path), 619, 612)
+    code, env, _, _ = cleaned(tmp_path, fake)
+
+    assert code == EXIT_OK
+    assert fake.ran(*TMUX, "kill-window", "-t", target("worker-501"))
+    assert records(env)[501].pull == 619
+
+
+def test_the_lock_released_onto_a_green_update_wakes_nobody(
+    tmp_path: Path, launched: list[tuple[int, str, str]]
+) -> None:
+    """A chain merged at the first try costs no token: its pull request
+    enters the queue on its own."""
+    fake, env, _, err = resume_world(tmp_path)
+    hold(env.settings, 720, 719, released="updated")
+    answer_state(fake, 720, GREEN)
+
+    assert run(env, ["start-next"]) == EXIT_OK, err.getvalue()
+    assert resumed_argv(fake) == []
+
+
+@pytest.mark.parametrize(
+    ("outcome", "rollup", "mergeable", "said"),
+    [
+        ("updated", RED, "MERGEABLE", "des checks ont fini rouges"),
+        ("conflict", GREEN, "CONFLICTING", "la PR est en conflit avec origin/main"),
+    ],
+    ids=["red", "conflict"],
+)
+def test_the_lock_released_onto_a_red_or_a_conflict_resumes_the_worker_told_so(
+    tmp_path: Path,
+    launched: list[tuple[int, str, str]],
+    outcome: str,
+    rollup: list[dict[str, str]],
+    mergeable: str,
+    said: str,
+) -> None:
+    """#719 merged: #720 brought up to date by GitHub went red, or its update
+    was refused — today's resume wakes the worker, told why its branch moved."""
+    fake, env, _, err = resume_world(tmp_path)
+    hold(env.settings, 720, 719, released=outcome)
+    answer_state(fake, 720, rollup, mergeable=mergeable)
+
+    assert run(env, ["start-next"]) == EXIT_OK, err.getvalue()
+    assert len(resumed_argv(fake)) == 1
+    reason = (tmp_path / "wt" / ".primers" / "520-resume.md").read_text()
+    assert said in reason
+    assert "retenue hors de la file de fusion" in reason and "#719" in reason
+    if outcome == "updated":
+        assert "`git pull` avant de corriger" in reason
+    else:
+        assert "fusionne `origin/main`" in reason
 
 
 def test_a_migration_taken_twice_resumes_with_the_number_to_take(

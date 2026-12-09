@@ -10,6 +10,12 @@ root of the repository that uses it), found by `--config`, else
 Every key is required and an unknown key is refused: a typo silently falling
 back to a default is a worker started in the wrong place.
 
+A machine serving several projects (spec tracerworks-dev#3, `machine.py`)
+says once what they share — `MACHINE_KEYS` — in its own file, which lists
+each project's file: the machine's keys are refused there, and each project
+loads as a project file alone would, the machine's values in it. Every
+error names the file its key belongs in.
+
 Two MACHINE overrides stay in the environment, for the real tests only:
 `TRACERWORKS_TMUX_SOCKET` (a separate tmux server, `tmux -L`) and
 `TRACERWORKS_MEMINFO`.
@@ -20,7 +26,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -66,6 +72,11 @@ class Waits:
     #: the memory available under the alert threshold for this long goes in
     #: the banner, with its three largest processes (#2096)
     low_memory_minutes: int = 15
+    #: a worker's session that died in development (spec tracerworks-dev#24):
+    #: an OOM kill in its scope this long before its death is its cause
+    death_cause_minutes: int = 10
+    #: a second death this long after its resume is not resumed: an alert
+    death_again_minutes: int = 120
 
 
 @dataclass(frozen=True)
@@ -88,7 +99,8 @@ class MergeQueue:
     #: CI's selection of before
     off_label: str
     #: a head without its own green light lane enters on an earlier head's,
-    #: for the same code diff (#1844): false switches the rule off
+    #: for the same file tree (spec tracerworks-dev#81) or the same code diff
+    #: (#1844): false switches both rules off
     reuse: bool = True
     #: what is not code for that diff, besides `docs/**` and `*.md` (git glob
     #: pathspecs from the repository's root)
@@ -97,6 +109,13 @@ class MergeQueue:
     #: a failed job whose failed step's name starts with one of them is a
     #: code red — the worker at once, no rerun (the queue and the light lanes)
     code_steps: tuple[str, ...] = ()
+    #: THE HEAVY JOBS (spec tracerworks-dev#69): the prefixes of the CI's
+    #: checks that make its heavy suite, compared as `nothing_check`. A pull
+    #: request whose head's latest run skipped every one of them is LIGHT;
+    #: a base moved only by light ones (and documentation) under a green full
+    #: suite is rechecked by the light lane of the updated head, never by a
+    #: second full suite. Empty, the file saying nothing: the rule off.
+    heavy_checks: tuple[str, ...] = ()
     #: passes in a row where `gh pr merge` fails for a reason other than
     #: « not mergeable » (network, rights) before the pull request in test
     #: leaves with it (#2156): never a queue frozen on one call
@@ -127,8 +146,27 @@ class Install:
 
 
 @dataclass(frozen=True)
+class ToolRepo:
+    """Where the tool lives when it is not the served repository
+    (tracerworks-dev#1): a clone of its own repository, installed from its
+    remote base branch."""
+
+    dir: Path
+    remote: str
+    branch: str
+
+    @property
+    def base_ref(self) -> str:
+        return f"{self.remote}/{self.branch}"
+
+
+@dataclass(frozen=True)
 class Settings:
     config_file: Path
+    #: the project's short name on its machine (spec tracerworks-dev#3):
+    #: `<slug>#<n>` names its chantier #n — the machine file's, else its
+    #: repository's name
+    slug: str
     # [github]
     github_repo: str  # owner/name
     ready_label: str  # the label of a spec ready for a worker
@@ -142,7 +180,9 @@ class Settings:
     parent_keywords: tuple[str, ...]  # « Parent : #n » in a ticket body
     blocker_keywords: tuple[str, ...]  # « Depends on : #a, #b »
     runner_name: str  # the self-hosted runners on the machine, comma-separated
-    deploy_workflow: str  # its successful runs are the deployments (dashboard)
+    #: its successful runs are the deployments (dashboard); None: not a
+    #: workflow — the tool's installation (`deploy_install`), or no prod
+    deploy_workflow: str | None
     #: the spec's labels its pull request carries (#1297): named in the
     #: primer, put back by `clean` when missing; none: nothing asked
     carried_labels: tuple[str, ...]
@@ -205,14 +245,16 @@ class Settings:
     #: default, the models allowed, and the spec's labels that choose them
     level: LevelRules
     # [install]
-    source_dir: str  # where the tool lives in the repository
-    config_in_repo: str  # this file, in the repository, installed with it
+    source_dir: str  # where the tool lives in its repository
+    config_in_repo: str  # this file, in the served repository, installed with it
     # [paths]
     state_file: Path
     cache_dir: Path  # the primers handed to workers
-    install_dir: Path  # copies of the tool, one per commit of the base branch
+    #: copies of the tool, one per commit of the base branch — or per pair
+    #: (the tool's, the project file's) with a tool repository
+    install_dir: Path
     bin_dir: Path  # where the `tracerworks` launcher is written
-    relauncher_log: Path  # the queue relauncher's journal: chantiers launched
+    relauncher_log: Path  # the queue relauncher's journal
     relauncher_timer: str  # its `systemd --user` timer: when it runs next (#869)
     # [serve] — the dashboard (#806)
     serve_host: str  # a LOCAL interface: the proxy in front terminates HTTPS
@@ -248,11 +290,42 @@ class Settings:
     # [alerts] — Telegram (#841)
     alerts_chat_id: str  # the chat the bot writes to
     alerts_token_file: Path  # the bot's token, outside the repository, mode 600
+    #: the project's own bound on its chantiers in flight, under a machine
+    #: whose `in_flight` holds for all its projects (spec tracerworks-dev#3);
+    #: None: the machine's alone
+    project_in_flight: int | None = None
     # [mcp] — the door of a remote session (`tracerworks mcp`, #2185)
     #: the `systemd --user` units its `machine` tool shows; none: none shown
     mcp_units: tuple[str, ...] = ()
     #: the workflows its `run_workflow` may run, on the base branch only
     mcp_workflows: tuple[str, ...] = ()
+    # [chains] (spec tracerworks-dev#59)
+    #: a spec whose head ticket waits for another spec starts on that spec's
+    #: branch once its pull request is ready (`chains.py`); false: today's
+    #: frontier — the merge queue's lock protects either way
+    early_start: bool = False
+    #: the families of a chantier's alerts switched off for this project
+    #: (keys of `alerts.FAMILIES`), in the Settings only (spec
+    #: tracerworks-dev#123): no project file says them
+    alerts_off: frozenset[str] = frozenset()
+    #: the tool's own repository (tracerworks-dev#1); None: the served one
+    #: carries it
+    tool_repo: ToolRepo | None = None
+    #: the folder of the machine's `npm` and `node`, for a self-update its
+    #: shell does not give them to (spec tracerworks-dev#137); None: the
+    #: PATH, then fnm's stable folder
+    node_bin: Path | None = None
+    #: the tool's installation is this project's deployment (spec
+    #: tracerworks-dev#38): only the project whose repository is the tool's
+    deploy_install: bool = False
+    # its look (spec tracerworks-dev#157, `look.py`)
+    #: its place in the machine file: its pastel while none is chosen
+    place: int = 0
+    #: its colour (a name of `look.PALETTE`), in the Settings only; None:
+    #: its rank's
+    color: str | None = None
+    #: its trigram, in the Settings only; None: its slug
+    short: str | None = None
     # machine overrides (environment)
     tmux_socket: str | None = None  # `tmux -L <socket>`; None = the default server
     meminfo: Path = Path("/proc/meminfo")
@@ -270,8 +343,26 @@ class Settings:
         return self.conventions.worktree_root
 
     @property
+    def owner(self) -> str:
+        """The account the repository belongs to (`owner` of `owner/name`)."""
+        return self.github_repo.split("/", 1)[0]
+
+    @property
     def base_ref(self) -> str:
         return f"{self.remote}/{self.base_branch}"
+
+    @property
+    def deploys(self) -> str:
+        """What a deployment of this project is (spec tracerworks-dev#38):
+        `workflow`, `install` (the tool's installation), or `none`."""
+        if self.deploy_install:
+            return "install"
+        return "workflow" if self.deploy_workflow else "none"
+
+    @property
+    def has_prod(self) -> bool:
+        """It deploys something: its merges are said in prod or not."""
+        return self.deploys != "none"
 
 
 _SCHEMA: dict[str, dict[str, type]] = {
@@ -287,6 +378,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "blocker_keywords": list,
         "runner": str,
         "deploy_workflow": str,
+        "deploy_install": bool,
         "carried_labels": list,
         "operator_login": str,
         "worker_logins": list,
@@ -321,7 +413,14 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "model_label_prefix": str,
         "effort_label_prefix": str,
     },
-    "install": {"source_dir": str, "config_in_repo": str},
+    "install": {
+        "source_dir": str,
+        "config_in_repo": str,
+        "tool_repo_dir": str,
+        "tool_remote": str,
+        "tool_branch": str,
+        "node_bin": str,
+    },
     "paths": {
         "state_file": str,
         "cache_dir": str,
@@ -359,6 +458,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "reuse": bool,
         "reuse_ignore": list,
         "code_steps": list,
+        "heavy_checks": list,
         "merge_error_passes": int,
         "flaky_max_tests": int,
         "flaky_bug_times": int,
@@ -376,14 +476,17 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "conflict_minutes": int,
         "red_unowned_minutes": int,
         "low_memory_minutes": int,
+        "death_cause_minutes": int,
+        "death_again_minutes": int,
     },
     "alerts": {"telegram_chat_id": str, "telegram_token_file": str},
     "mcp": {"units": list, "workflows": list},
+    "chains": {"early_start": bool},
 }
 
 #: Sections a file may leave out whole (#2185: a project without a remote
 #: session's door).
-_OPTIONAL_SECTIONS = {"mcp"}
+_OPTIONAL_SECTIONS = {"mcp", "chains"}
 
 
 def config_path(explicit: str | None, env: Mapping[str, str]) -> Path:
@@ -462,16 +565,23 @@ def _at_least_one(value: int, source: Path) -> int:
 #: Lists that are required but may be empty (#1529: no worker has its own
 #: GitHub login yet).
 _MAY_BE_EMPTY = {
+    # A CI on GitHub's machines: no self-hosted runner to name (« none »).
+    ("github", "runner"),
     ("github", "worker_logins"),
     ("workers", "stripped_env"),
     ("merge_queue", "reuse_ignore"),
     ("merge_queue", "code_steps"),
+    ("merge_queue", "heavy_checks"),
     ("mcp", "units"),
     ("mcp", "workflows"),
 }
 
 #: Keys a file may leave out (#851: without `since`, the project's whole history).
 _OPTIONAL = {
+    ("install", "tool_repo_dir"),
+    ("install", "tool_remote"),
+    ("install", "tool_branch"),
+    ("install", "node_bin"),
     ("history", "since"),
     ("history", "reaper_log"),
     ("workers", "shared_dirs"),
@@ -485,6 +595,8 @@ _OPTIONAL = {
     ("workers", "scope_prefix"),
     ("workers", "in_flight"),
     ("github", "carried_labels"),
+    ("github", "deploy_workflow"),
+    ("github", "deploy_install"),
     ("quotas", "budget_variable"),
     ("history", "actions_slope_days"),
     ("history", "actions_half_life_hours"),
@@ -497,9 +609,12 @@ _OPTIONAL = {
     ("waits", "conflict_minutes"),
     ("waits", "red_unowned_minutes"),
     ("waits", "low_memory_minutes"),
+    ("waits", "death_cause_minutes"),
+    ("waits", "death_again_minutes"),
     ("merge_queue", "reuse"),
     ("merge_queue", "reuse_ignore"),
     ("merge_queue", "code_steps"),
+    ("merge_queue", "heavy_checks"),
     ("merge_queue", "merge_error_passes"),
     ("merge_queue", "flaky_max_tests"),
     ("merge_queue", "flaky_bug_times"),
@@ -507,23 +622,176 @@ _OPTIONAL = {
     ("merge_queue", "flaky_bug_close_days"),
     ("mcp", "units"),
     ("mcp", "workflows"),
+    ("chains", "early_start"),
 }
 
+#: What a machine file says once for all its projects (spec
+#: tracerworks-dev#3): whole sections, and the machine's keys of the others.
+#: Under a machine, a project file that says one is refused.
+MACHINE_KEYS: dict[str, frozenset[str]] = {
+    # its state (the operator's declarations, `max_workers`), its install,
+    # its relauncher; `cache_dir` stays each project's: its primers and hooks
+    # are named by the spec's number
+    "paths": frozenset(
+        {"state_file", "install_dir", "bin_dir", "relauncher_log", "relauncher_timer"}
+    ),
+    "serve": frozenset(_SCHEMA["serve"]),
+    "alerts": frozenset(_SCHEMA["alerts"]),
+    # the Claude quota and the account's billing; `budget_variable` is a
+    # variable of each repository
+    "quotas": frozenset(
+        {
+            "claude_file",
+            "claude_statusline",
+            "billing_token_file",
+            "actions_included_minutes",
+        }
+    ),
+    # the base, its journals, its copies and slopes; `since` and
+    # `ci_workflow` are each repository's
+    "history": frozenset(
+        {
+            "db",
+            "health_log",
+            "reaper_log",
+            "backup_dir",
+            "actions_slope_days",
+            "actions_half_life_hours",
+            "claude_week_slope_days",
+            "claude_week_half_life_hours",
+        }
+    ),
+    # the slice and its caps, the operator, the workers' one token, the
+    # machine's limit on chantiers in flight
+    "workers": frozenset(
+        {
+            "systemd_slice",
+            "memory_max",
+            "test_max_minutes",
+            "background_max_minutes",
+            "stripped_env",
+            "operator",
+            "github_token_file",
+            "in_flight",
+        }
+    ),
+    # the tool, installed once, and the Node that builds its web app;
+    # `config_in_repo` is each project's file
+    "install": frozenset(
+        {"source_dir", "tool_repo_dir", "tool_remote", "tool_branch", "node_bin"}
+    ),
+    # the door's units are the machine's; its workflows, each repository's
+    "mcp": frozenset({"units"}),
+}
+#: A machine's key a project file may say too, for itself alone: its own
+#: bound on chantiers in flight, under the machine's.
+_PROJECT_TOO = {"workers": frozenset({"in_flight"})}
+#: The sections a project file under a machine never holds.
+_MACHINE_SECTIONS = {s for s, keys in MACHINE_KEYS.items() if keys == set(_SCHEMA[s])}
 
-def _checked(data: dict[str, Any], source: Path) -> dict[str, dict[str, Any]]:
+#: A project's slug on its machine: `<slug>#<n>` (spec tracerworks-dev#3).
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]*")
+#: `<owner>/<name>` as GitHub allows them.
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
+
+#: The file a key belongs in, for an error: (section, key or None) → file.
+Where = Callable[[str, str | None], Path]
+
+
+@dataclass(frozen=True)
+class Listing:
+    """A project as its machine file lists it (spec tracerworks-dev#3): its
+    slug, and the machine's sections — the file's own, `[[project]]` aside."""
+
+    slug: str
+    machine: Mapping[str, Any]
+    source: Path
+
+    def where(self, project_file: Path) -> Where:
+        def where(section: str, key: str | None) -> Path:
+            keys = MACHINE_KEYS.get(section, frozenset())
+            mine = section in _MACHINE_SECTIONS if key is None else key in keys
+            return self.source if mine else project_file
+
+        return where
+
+
+def _alone(source: Path) -> Where:
+    """A project file alone: every key is its own."""
+    return lambda section, key: source
+
+
+def slug_of(repo: str) -> str:
+    """A project file alone: its repository's name, as a slug."""
+    name = repo.rsplit("/", 1)[-1].lower()
+    return re.sub(r"[^a-z0-9]+", "-", name).strip("-") or "project"
+
+
+def _merged(
+    data: dict[str, Any], source: Path, listing: Listing
+) -> tuple[dict[str, Any], Any]:
+    """The project's data with the machine's keys in it, and the project's
+    own `[workers] in_flight` (None: unsaid). The machine's file is strict
+    as a project's is; a machine's key in the project's is refused, never
+    silently overridden."""
+    machine = listing.machine
+    unknown = set(machine) - set(MACHINE_KEYS)
+    if unknown:
+        raise ConfigError(f"{listing.source}: unknown section(s) {sorted(unknown)}")
+    for section, table in machine.items():
+        if not isinstance(table, dict):
+            raise ConfigError(f"{listing.source}: [{section}] must be a table")
+        extra = set(table) - MACHINE_KEYS[section]
+        if extra:
+            raise ConfigError(
+                f"{listing.source}: unknown key(s) in [{section}]: {sorted(extra)}"
+            )
+    alone = f"is the machine's: it is said in {listing.source} alone"
+    for section, keys in MACHINE_KEYS.items():
+        table = data.get(section)
+        if not isinstance(table, dict):
+            continue
+        if section in _MACHINE_SECTIONS:
+            raise ConfigError(f"{source}: [{section}] {alone}")
+        theirs = (set(table) & keys) - _PROJECT_TOO.get(section, frozenset())
+        if theirs:
+            raise ConfigError(f"{source}: [{section}] {min(theirs)} {alone}")
+    merged = {k: dict(v) if isinstance(v, dict) else v for k, v in data.items()}
+    workers = merged.get("workers")
+    own = workers.pop("in_flight", None) if isinstance(workers, dict) else None
+    if own is not None and not _whole_number(own):
+        raise ConfigError(f"{source}: [workers] in_flight must be {_WHOLE_NUMBER_SAID}")
+    for section, table in machine.items():
+        into = merged.setdefault(section, {})
+        if isinstance(into, dict):  # else `_checked` says the section missing
+            into.update(table)
+    return merged, own
+
+
+_WHOLE_NUMBER_SAID = "a whole number from 1 to 65535"
+
+
+def _whole_number(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value < 65536
+
+
+def _checked(data: dict[str, Any], where: Where) -> dict[str, dict[str, Any]]:
     unknown = set(data) - set(_SCHEMA)
     if unknown:
-        raise ConfigError(f"{source}: unknown section(s) {sorted(unknown)}")
+        raise ConfigError(
+            f"{where(min(unknown), None)}: unknown section(s) {sorted(unknown)}"
+        )
     for section, keys in _SCHEMA.items():
         table = data.get(section)
         if table is None and section in _OPTIONAL_SECTIONS:
             table = data[section] = {}
         if not isinstance(table, dict):
-            raise ConfigError(f"{source}: missing section [{section}]")
+            raise ConfigError(f"{where(section, None)}: missing section [{section}]")
         extra = set(table) - set(keys)
         if extra:
             raise ConfigError(
-                f"{source}: unknown key(s) in [{section}]: {sorted(extra)}"
+                f"{where(section, min(extra))}: unknown key(s) in [{section}]:"
+                f" {sorted(extra)}"
             )
         for key, kind in keys.items():
             value = table.get(key)
@@ -535,15 +803,12 @@ def _checked(data: dict[str, Any], source: Path) -> dict[str, dict[str, Any]]:
                 valid = isinstance(value, bool)
                 expected = "true or false"
             elif kind is str:
-                valid = isinstance(value, str) and bool(value.strip())
-                expected = "a non-empty string"
+                empty_ok = (section, key) in _MAY_BE_EMPTY
+                valid = isinstance(value, str) and (bool(value.strip()) or empty_ok)
+                expected = "a string" if empty_ok else "a non-empty string"
             elif kind is int:
-                valid = (
-                    isinstance(value, int)
-                    and not isinstance(value, bool)
-                    and 0 < value < 65536
-                )
-                expected = "a whole number from 1 to 65535"
+                valid = _whole_number(value)
+                expected = _WHOLE_NUMBER_SAID
             else:
                 empty_ok = (section, key) in _MAY_BE_EMPTY
                 valid = (
@@ -555,46 +820,72 @@ def _checked(data: dict[str, Any], source: Path) -> dict[str, dict[str, Any]]:
                     "a list of strings" if empty_ok else "a non-empty list of strings"
                 )
             if not valid:
-                raise ConfigError(f"{source}: [{section}] {key} must be {expected}")
+                raise ConfigError(
+                    f"{where(section, key)}: [{section}] {key} must be {expected}"
+                )
     if any(
         not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v)
         for v in data["workers"].get("stripped_env", [])
     ):
         raise ConfigError(
-            f"{source}: [workers] stripped_env must be environment variable names"
+            f"{where('workers', 'stripped_env')}: [workers] stripped_env must be"
+            " environment variable names"
         )
     shared = data["workers"].get("shared_dirs", [])
     if not all(_inside(d) for d in shared):
         raise ConfigError(
-            f"{source}: [workers] shared_dirs must be paths inside the repository"
+            f"{where('workers', 'shared_dirs')}: [workers] shared_dirs must be"
+            " paths inside the repository"
         )
-    _check_installs(data["workers"].get("installs", []), shared, source)
+    _check_installs(
+        data["workers"].get("installs", []), shared, where("workers", "installs")
+    )
     hooks = data["workers"].get("hooks_dir")
     if hooks is not None and not _inside(hooks):
         raise ConfigError(
-            f"{source}: [workers] hooks_dir must be a path inside the repository"
+            f"{where('workers', 'hooks_dir')}: [workers] hooks_dir must be a path"
+            " inside the repository"
         )
     slice_name = data["workers"].get("systemd_slice")
     if slice_name is not None and not re.fullmatch(
         r"[A-Za-z0-9_-]+\.slice", slice_name
     ):
         raise ConfigError(
-            f"{source}: [workers] systemd_slice must be a slice name (x.slice)"
+            f"{where('workers', 'systemd_slice')}: [workers] systemd_slice must be"
+            " a slice name (x.slice)"
         )
     scratch = data["workers"].get("scratch_dir")
     if scratch is not None and (
         Path(scratch).name != scratch or scratch in (".", "..")
     ):
         raise ConfigError(
-            f"{source}: [workers] scratch_dir must be one folder name of the worktree"
+            f"{where('workers', 'scratch_dir')}: [workers] scratch_dir must be one"
+            " folder name of the worktree"
         )
+    if "deploy_workflow" in data["github"] and data["github"].get("deploy_install"):
+        raise ConfigError(
+            f"{where('github', 'deploy_install')}: [github] deploy_workflow and"
+            " deploy_install both say what a deployment is — one, or neither"
+            " (no prod)"
+        )
+    install = data["install"]
+    for key in ("tool_remote", "tool_branch"):
+        if key in install and "tool_repo_dir" not in install:
+            raise ConfigError(
+                f"{where('install', key)}: [install] {key} names the remote or"
+                " branch of tool_repo_dir, which is not set"
+            )
     if not all(re.fullmatch(UNIT_NAME, u) for u in data["mcp"].get("units", [])):
-        raise ConfigError(f"{source}: [mcp] units must be systemd unit names")
+        raise ConfigError(
+            f"{where('mcp', 'units')}: [mcp] units must be systemd unit names"
+        )
     if not all(
         re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml", w)
         for w in data["mcp"].get("workflows", [])
     ):
-        raise ConfigError(f"{source}: [mcp] workflows must be workflow file names")
+        raise ConfigError(
+            f"{where('mcp', 'workflows')}: [mcp] workflows must be workflow file names"
+        )
     return data
 
 
@@ -689,8 +980,19 @@ def _path(value: str) -> Path:
     return Path(value).expanduser()
 
 
-def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Settings:
-    checked = _checked(data, source)
+def parse(
+    data: dict[str, Any],
+    source: Path,
+    env: Mapping[str, str],
+    listing: Listing | None = None,
+) -> Settings:
+    """A project file alone, or (`listing`) one its machine file lists."""
+    if listing is None:
+        own_in_flight, where = None, _alone(source)
+    else:
+        data, own_in_flight = _merged(data, source, listing)
+        where = listing.where(source)
+    checked = _checked(data, where)
     github, git, workers = checked["github"], checked["git"], checked["workers"]
     install, paths, serve = checked["install"], checked["paths"], checked["serve"]
     quotas, history = checked["quotas"], checked["history"]
@@ -702,6 +1004,7 @@ def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Setting
         ) from exc
     return Settings(
         config_file=source,
+        slug=slug_of(github["repo"]) if listing is None else listing.slug,
         github_repo=github["repo"],
         ready_label=github["ready_label"],
         launch_label=github["launch_label"],
@@ -712,7 +1015,8 @@ def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Setting
         parent_keywords=tuple(github["parent_keywords"]),
         blocker_keywords=tuple(github["blocker_keywords"]),
         runner_name=github["runner"],
-        deploy_workflow=github["deploy_workflow"],
+        deploy_workflow=github.get("deploy_workflow"),
+        deploy_install=github.get("deploy_install", False),
         carried_labels=tuple(github.get("carried_labels", ())),
         operator_login=github["operator_login"],
         worker_logins=tuple(github["worker_logins"]),
@@ -754,10 +1058,25 @@ def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Setting
         worker_token_file=_path(workers["github_token_file"]),
         guard_probe_tool=workers["guard_probe_tool"],
         stripped_env=tuple(workers["stripped_env"]),
-        in_flight=_at_least_one(workers.get("in_flight", IN_FLIGHT), source),
+        in_flight=_at_least_one(
+            workers.get("in_flight", IN_FLIGHT), where("workers", "in_flight")
+        ),
+        project_in_flight=own_in_flight,
         level=_level(workers, source),
         source_dir=install["source_dir"],
         config_in_repo=install["config_in_repo"],
+        tool_repo=(
+            ToolRepo(
+                dir=_path(install["tool_repo_dir"]),
+                # Unsaid, the served repository's: never a name written in
+                # the code (the extractability rule: no project value in it).
+                remote=install.get("tool_remote", git["remote"]),
+                branch=install.get("tool_branch", git["base_branch"]),
+            )
+            if "tool_repo_dir" in install
+            else None
+        ),
+        node_bin=_path(install["node_bin"]) if "node_bin" in install else None,
         state_file=_path(paths["state_file"]),
         cache_dir=_path(paths["cache_dir"]),
         install_dir=_path(paths["install_dir"]),
@@ -797,6 +1116,7 @@ def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Setting
                 ),
                 "reuse_ignore": tuple(checked["merge_queue"].get("reuse_ignore") or ()),
                 "code_steps": tuple(checked["merge_queue"].get("code_steps") or ()),
+                "heavy_checks": tuple(checked["merge_queue"].get("heavy_checks") or ()),
                 "flaky_max_tests": _not_negative(
                     checked["merge_queue"].get("flaky_max_tests", 0), source
                 ),
@@ -817,6 +1137,7 @@ def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Setting
         alerts_token_file=_path(checked["alerts"]["telegram_token_file"]),
         mcp_units=tuple(checked["mcp"].get("units", ())),
         mcp_workflows=tuple(checked["mcp"].get("workflows", ())),
+        early_start=checked["chains"].get("early_start", False),
         tmux_socket=env.get("TRACERWORKS_TMUX_SOCKET") or None,
         meminfo=Path(env.get("TRACERWORKS_MEMINFO", "/proc/meminfo")),
         proc=Path(env.get("TRACERWORKS_PROC", "/proc")),
@@ -824,15 +1145,22 @@ def parse(data: dict[str, Any], source: Path, env: Mapping[str, str]) -> Setting
     )
 
 
-def load(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Settings:
-    env = os.environ if env is None else env
-    path = config_path(explicit, env)
+#: The file `--config` or `$TRACERWORKS_CONFIG` names is not there.
+NO_CONFIGURATION = "no project configuration (--config, $TRACERWORKS_CONFIG)"
+
+
+def read(path: Path, missing: str = NO_CONFIGURATION) -> dict[str, Any]:
+    """A TOML file's data; `missing` said when it is not there."""
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
-        raise ConfigError(
-            f"{path}: no project configuration (--config, $TRACERWORKS_CONFIG)"
-        ) from exc
+        raise ConfigError(f"{path}: {missing}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
-    return parse(data, path, env)
+
+
+def load(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Settings:
+    """A project file alone (a machine's: `machine.load`)."""
+    env = os.environ if env is None else env
+    path = config_path(explicit, env)
+    return parse(read(path), path, env)

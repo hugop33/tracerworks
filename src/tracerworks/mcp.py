@@ -15,16 +15,19 @@ comes back word for word, with its exit code; nothing is retried.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
 from tracerworks.disk import KB_PER_GB, KB_PER_MB, filesystem
+from tracerworks.errors import Refused
+from tracerworks.machine import Machine
 from tracerworks.observe import available_memory_mb
 from tracerworks.process import CommandError, Result, Runner
 from tracerworks.runtime.tmux import Tmux
-from tracerworks.settings import Settings
+from tracerworks.settings import SLUG, Settings
 
 #: The versions of MCP this server speaks, the newest first: a client asking
 #: another one is answered with the newest.
@@ -66,11 +69,26 @@ Command = Callable[[Sequence[str], bytes | None], Outcome]
 
 @dataclass(frozen=True)
 class Door:
-    settings: Settings
+    """The machine's door: every project it serves (spec tracerworks-dev#3)."""
+
+    machine: Machine
     runner: Runner
-    tmux: Tmux
     tracerworks: Command
     uid: int
+
+    @property
+    def settings(self) -> Settings:
+        """The machine's values, which every project carries."""
+        return self.machine.shared
+
+    def tmux(self, settings: Settings) -> Tmux:
+        """The project's own tmux session."""
+        return Tmux(self.runner, settings.tmux_session, settings.tmux_socket)
+
+    def numbered(self, value: int | str) -> tuple[Settings, int]:
+        """A spec's or a pull request's project, and its number."""
+        settings, number = self.machine.named(str(value))
+        return settings, int(number)
 
 
 class InvalidParams(ValueError):
@@ -111,18 +129,49 @@ class Tool:
                     raise InvalidParams(f"missing argument: {name}")
                 continue
             value = arguments[name]
-            if self.params[name][0]["type"] == "string":
+            kind = self.params[name][0]["type"]
+            if kind == "string":
                 if not isinstance(value, str) or not value.strip():
                     raise InvalidParams(f"{name} must be a non-empty string")
                 if len(value) > MAX_TEXT:
                     raise InvalidParams(f"{name} is longer than {MAX_TEXT} characters")
-            elif not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                raise InvalidParams(f"{name} must be a whole number from 1 on")
+            elif kind == "integer":
+                if not _counted(value):
+                    raise InvalidParams(f"{name} must be a whole number from 1 on")
+            elif not (
+                _counted(value)
+                or (isinstance(value, str) and NUMBERED.fullmatch(value))
+            ):
+                raise InvalidParams(
+                    f"{name} must be a whole number from 1 on, or <project>#<number>"
+                )
         return arguments
 
 
-SPEC = ({"type": "integer", "minimum": 1, "description": "number of the spec"}, True)
-PULL = ({"type": "integer", "minimum": 1, "description": "number of the PR"}, True)
+def _counted(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+#: A spec or a pull request: its number, or `<project>#<number>` on a
+#: machine of several projects (spec tracerworks-dev#3).
+NUMBERED = re.compile(rf"(?:{SLUG.pattern}#)?[1-9][0-9]*")
+
+
+def _numbered(what: str) -> tuple[dict[str, Any], bool]:
+    return (
+        {
+            "type": ["integer", "string"],
+            "minimum": 1,
+            "pattern": f"^{NUMBERED.pattern}$",
+            "description": f"number of the {what};"
+            f" <project>#<number> on a machine of several projects",
+        },
+        True,
+    )
+
+
+SPEC = _numbered("spec")
+PULL = _numbered("PR")
 TEXT = (
     {
         "type": "string",
@@ -134,7 +183,8 @@ TEXT = (
 WORKFLOW = (
     {
         "type": "string",
-        "description": "the workflow's file, one of [mcp] workflows of the project",
+        "description": "the workflow's file, one of [mcp] workflows of the"
+        " project; <project>#<file> on a machine of several projects",
     },
     True,
 )
@@ -208,13 +258,15 @@ def _serve_log(door: Door, arguments: Mapping[str, Any]) -> Outcome:
 
 
 def _worker_screen(door: Door, arguments: Mapping[str, Any]) -> Outcome:
-    window = door.settings.conventions.window_name(int(arguments["spec"]))
-    names = {w.name for w in door.tmux.list_windows()}
+    settings, spec = door.numbered(arguments["spec"])
+    window = settings.conventions.window_name(spec)
+    tmux = door.tmux(settings)
+    names = {w.name for w in tmux.list_windows()}
     if window not in names:
         return Outcome(1, f"no window {window}: the worker is not running")
     count = lines_of(arguments)
     # the window's own history too, without its colours (no `-e`): plain text
-    return Outcome(0, last_lines(door.tmux.capture(window, history=count), count))
+    return Outcome(0, last_lines(tmux.capture(window, history=count), count))
 
 
 def _machine(door: Door, arguments: Mapping[str, Any]) -> Outcome:
@@ -238,14 +290,19 @@ def _memory(meminfo: Path) -> list[str]:
 
 
 def _disk(door: Door) -> list[str]:
-    path = door.settings.worktree_root
-    found = filesystem(door.runner, path)
-    if found is None:
-        return [f"disk: unreadable ({path})"]
-    return [
-        f"disk: {found.used_percent:.0f} % used,"
-        f" {found.available_kb / KB_PER_GB:.1f} GB available ({path})"
-    ]
+    """Where each project's worktrees are."""
+    lines = []
+    for project in door.machine.projects:
+        path = project.worktree_root
+        found = filesystem(door.runner, path)
+        if found is None:
+            lines.append(f"disk: unreadable ({path})")
+            continue
+        lines.append(
+            f"disk: {found.used_percent:.0f} % used,"
+            f" {found.available_kb / KB_PER_GB:.1f} GB available ({path})"
+        )
+    return lines
 
 
 def _health(log: Path) -> list[str]:
@@ -304,11 +361,11 @@ def _processes(door: Door) -> list[str]:
 
 
 def _pr_checks(door: Door, arguments: Mapping[str, Any]) -> Outcome:
+    settings, pr = door.numbered(arguments["pr"])
     # gh: 1 when a check failed, 8 when some are pending — answers, not errors
     return of_result(
         door.runner(
-            ["gh", "pr", "checks", str(arguments["pr"]), "--repo",
-             door.settings.github_repo]
+            ["gh", "pr", "checks", str(pr), "--repo", settings.github_repo]
         ),
         frozenset({0, 1, 8}),
     )  # fmt: skip
@@ -330,8 +387,8 @@ def _restart_serve(door: Door, arguments: Mapping[str, Any]) -> Outcome:
 
 
 def _run_workflow(door: Door, arguments: Mapping[str, Any]) -> Outcome:
-    name: str = arguments["name"]
-    allowed = door.settings.mcp_workflows
+    settings, name = door.machine.named(arguments["name"])
+    allowed = settings.mcp_workflows
     if name not in allowed:
         return Outcome(
             1,
@@ -341,8 +398,8 @@ def _run_workflow(door: Door, arguments: Mapping[str, Any]) -> Outcome:
     return of_result(
         door.runner(
             [
-                "gh", "workflow", "run", name, "--repo", door.settings.github_repo,
-                "--ref", door.settings.base_branch,
+                "gh", "workflow", "run", name, "--repo", settings.github_repo,
+                "--ref", settings.base_branch,
             ]
         )
     )  # fmt: skip
@@ -543,6 +600,8 @@ class Server:
             return _error(ident, INVALID_PARAMS, f"{tool.name}: {exc}")
         try:
             outcome = tool.run(self.door, arguments)
+        except Refused as exc:  # a project unknown or unsaid
+            outcome = Outcome(1, str(exc))
         except CommandError as exc:
             outcome = Outcome(3, str(exc))
         except Exception as exc:

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from tracerworks import procfs
-from tracerworks.conventions import Conventions
+from tracerworks.conventions import Conventions, Scopes
 from tracerworks.measures import MEMORY_LOW_MB
 from tracerworks.observe import available_memory_mb
 from tracerworks.query import QueryError, open_read_only
@@ -72,23 +72,27 @@ def streak(path: Path, now: float) -> float | None:
 
 
 def largest(
-    proc: Path, conventions: Conventions, *, page_kb: int | None = None
+    proc: Path, conventions: Conventions | Scopes, *, page_kb: int | None = None
 ) -> list[dict[str, Any]]:
     """The largest processes now (resident memory), each with the worker its
-    scope says, or None; none when /proc is unreadable."""
+    scope says, or None; none when /proc is unreadable. On a machine
+    (`Scopes`, spec tracerworks-dev#3), each with its project's slug too."""
     read = procfs.processes(proc, ticks=1, page_kb=page_kb)  # no age read here
     if read is None:
         return []
     _, seen = read
     top = sorted(seen, key=lambda one: (-one.rss_kb, one.pid))[:LARGEST]
+    machine = isinstance(conventions, Scopes)
+    scopes = (
+        conventions if isinstance(conventions, Scopes) else Scopes.alone(conventions)
+    )
     return [
         {
             "pid": one.pid,
             "name": one.name,
             "mb": one.rss_kb // 1024,
-            "spec": scope[1]
-            if (scope := conventions.spec_of_scope(one.cgroup))
-            else None,
+            "spec": found.spec if (found := scopes.of(one.cgroup)) else None,
+            **({"project": found.slug if found else None} if machine else {}),
         }
         for one in top
     ]

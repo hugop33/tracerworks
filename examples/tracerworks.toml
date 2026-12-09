@@ -28,7 +28,10 @@ blocker_keywords = ["Blocked by", "Depends on"]
 # Your self-hosted CI runners, comma-separated: one busy raises the memory
 # floor a launch needs. A runner not registered is ignored.
 runner = "my-runner-1"
-# The workflow whose successful runs are your deployments (dashboard).
+# What a deployment is, one of three (dashboard): the successful runs of a
+# workflow; `deploy_install = true` instead — the tool's own repository only —
+# each `self-update` that changes the installed commit; neither: no prod. A
+# merged pull request is in prod once a deployment's commit contains it.
 deploy_workflow = "deploy.yml"
 # Labels of a spec its pull request carries too (e.g. a CI mode). Optional.
 # carried_labels = ["ci-fast"]
@@ -124,17 +127,28 @@ primer_rules = [
 # `tracerworks self-update` installs the tool from your repository's base
 # branch when you keep it in the repository (source_dir), with its project
 # file (config_in_repo). Installed with uv or pipx, you do not need it.
+#
+# Or keep the tool in a clone of its own repository: name it tool_repo_dir
+# (its remote and branch default to [git] remote and base_branch). self-update then takes
+# source_dir from the base commit of that clone's branch, and config_in_repo
+# from your repository's, into one copy named after both commits.
 [install]
 source_dir = "tools/tracerworks"
 config_in_repo = "tracerworks.toml"
+# tool_repo_dir = "~/tracerworks-src"   # with source_dir = "src/tracerworks"
+# tool_remote = "origin"
+# tool_branch = "main"
+# The folder of npm and node, for a self-update its shell gives no Node to
+# (looked for after the PATH, before fnm's ~/.local/share/fnm/aliases/default/bin):
+# node_bin = "~/.nvm/versions/node/v24.11.0/bin"
 
 [paths]
 state_file = "~/.config/tracerworks/state.yaml"
 cache_dir = "~/.cache/tracerworks"
 install_dir = "~/.local/share/tracerworks"
 bin_dir = "~/.local/bin"
-# The relauncher's journal and timer (examples/systemd): the dashboard reads
-# what it launched, and when it runs next.
+# The relauncher's journal and timer (examples/systemd): the dashboard says
+# when it runs next.
 relauncher_log = "~/tracerworks-next.log"
 relauncher_timer = "tracerworks-next.timer"
 
@@ -180,8 +194,23 @@ nothing_check = "checks ("
 night_event = "workflow_dispatch"
 # The one way around the queue, for a production emergency.
 off_label = "skip-queue"
-# A test that failed then passed is rerun once, up to this many.
+# The prefixes of your CI's heavy checks. When the base moves under a green
+# full suite only by pull requests whose CI skipped every one of them, the
+# queue rechecks the updated head by its light lane instead of running a
+# second full suite. Empty (the default): any code merged runs it again.
+heavy_checks = ["integration", "browser"]
+# A test that failed then passed is rerun once, up to this many. This, and
+# `reuse` (true by default), are defaults only: the Settings tab sets them per
+# project, on the machine, without a pull request.
 flaky_max_tests = 3
+
+# Chained specs: a spec whose head ticket waits for another spec starts on
+# that spec's branch as soon as its pull request is ready, instead of after
+# its merge; its own pull request waits in front of the queue until the
+# other merges. Off by default. This is the default only: the Settings tab
+# switches it per project, on the machine, without a pull request.
+# [chains]
+# early_start = true
 
 [waits]
 # A worker waiting for you this long: human_label on its spec, with why.
@@ -209,6 +238,13 @@ decision = [
     "\\birreversible\\b",
     "\\bsecurity\\b",
 ]
+# A worker's session that died in development (no window, nobody stopped
+# it) keeps its place and is resumed once, told why: an OOM kill in its
+# scope this long before its death is its cause.
+death_cause_minutes = 10
+# A second death this long after its resume is not resumed: an alert, until
+# `tracerworks start <spec>`.
+death_again_minutes = 120
 
 # Alerts on Telegram: a bot's token (mode 600) and your chat's id.
 [alerts]

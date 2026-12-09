@@ -1065,3 +1065,68 @@ def test_an_install_that_succeeds_without_its_folder_says_so(tmp_path: Path) -> 
 
     assert "the command made no folder" in err.getvalue()
     assert "all good" not in err.getvalue()
+
+
+def test_a_memory_cap_set_holds_for_the_workers_started_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec tracerworks-dev#123, ticket #127: `workers.memory_max` set for
+    the project caps the scope of the next worker `start` launches; a
+    worker alive keeps its scope — no running unit is touched."""
+    from tracerworks.runtime.tmux_worktree import TmuxWorktreeRuntime
+
+    caps: list[tuple[int, int]] = []
+    monkeypatch.setattr(TmuxWorktreeRuntime, "launch_blocker", lambda self, p: None)
+    monkeypatch.setattr(TmuxWorktreeRuntime, "guard_blocker", lambda self, s: None)
+    monkeypatch.setattr(
+        TmuxWorktreeRuntime,
+        "spawn",
+        lambda self, spec, provider, primer, level: caps.append(
+            (spec, self.settings.worker_memory_max_gb)
+        ),
+    )
+    fake = world(tmp_path)
+    issue_answer(fake, 600, "Spec — Console opérateur")
+    git_repo_answers(fake)
+    env, _, err = make_env(fake, tmp_path)
+    env = calm(fake, tmp_path, env)
+    assert env.settings.worker_memory_max_gb != 5
+    env.settings.state_file.parent.mkdir(parents=True, exist_ok=True)
+    env.settings.state_file.write_text(
+        f"workers_memory_max:\n  {env.settings.slug}: 5\n"
+    )
+
+    assert run(env, ["start", "600"]) == EXIT_OK, err.getvalue()
+
+    assert caps == [(600, 5)]
+    assert not [c for c in fake.calls if "set-property" in c.argv]
+
+
+def test_primer_rules_set_hold_for_the_workers_started_after_them(
+    tmp_path: Path, launched: list[tuple[int, str, str]]
+) -> None:
+    """Spec tracerworks-dev#123, ticket #128: `workers.primer_rules` set for
+    the project are the next primer's, `{branch}` replaced; a worker alive
+    keeps the primer it was given — none is written again."""
+    fake = world(tmp_path)
+    issue_answer(fake, 600, "Spec — Console opérateur")
+    git_repo_answers(fake)
+    env, _, err = make_env(fake, tmp_path)
+    env = calm(fake, tmp_path, env)
+    alive = tmp_path / "cache" / "primer-520.md"
+    alive.parent.mkdir(parents=True, exist_ok=True)
+    alive.write_text("the rules it was given\n", encoding="utf-8")
+    env.settings.state_file.parent.mkdir(parents=True, exist_ok=True)
+    env.settings.state_file.write_text(
+        "workers_primer_rules:\n"
+        f"  {env.settings.slug}:\n"
+        '    - "seulement ce ticket : « #1 », sur {branch}"\n'
+    )
+
+    assert run(env, ["start", "600"]) == EXIT_OK, err.getvalue()
+
+    primer = (tmp_path / "cache" / "primer-600.md").read_text()
+    assert "seulement ce ticket : « #1 », sur agent/600-console-operateur" in primer
+    assert "un mot-clé Closes par ticket" not in primer, "the file's rules"
+    assert alive.read_text(encoding="utf-8") == "the rules it was given\n"
+    assert [spec for spec, _, _ in launched] == [600]

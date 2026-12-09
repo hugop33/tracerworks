@@ -81,11 +81,18 @@ class Repos:
 
     def merge_main(self, branch: str) -> str:
         """The worker merges the base into its branch and pushes."""
-        git(self.work, "checkout", "--quiet", branch)
-        git(self.work, "merge", "--quiet", "--no-edit", "main")
-        git(self.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
-        git(self.work, "push", "--quiet", "--force", "origin",
-            f"HEAD:refs/pull/{PULL}/head")  # fmt: skip
+        return self.merge("main", into=branch)
+
+    def merge(self, source: str, *, into: str, pull: bool = True) -> str:
+        """`source` merged into `into` (a merge commit, always) and pushed —
+        the pull request's head too unless `pull` is False (another pull
+        request's branch, the base)."""
+        git(self.work, "checkout", "--quiet", into)
+        git(self.work, "merge", "--quiet", "--no-ff", "--no-edit", source)
+        git(self.work, "push", "--quiet", "origin", f"HEAD:refs/heads/{into}")
+        if pull:
+            git(self.work, "push", "--quiet", "--force", "origin",
+                f"HEAD:refs/pull/{PULL}/head")  # fmt: skip
         return git(self.work, "rev-parse", "HEAD")
 
     def code(self, ignore: tuple[str, ...] = ()) -> Code:

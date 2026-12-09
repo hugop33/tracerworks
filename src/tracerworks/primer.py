@@ -21,8 +21,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tracerworks.hook_state import MEMORY_MARKER
+
+if TYPE_CHECKING:
+    from tracerworks.chains import Chain
 
 
 def primer(
@@ -38,7 +42,11 @@ def primer(
     carried: Sequence[str] = (),
     scratch: Path | None = None,
     trusted: Sequence[str] = (),
+    parent: Chain | None = None,
+    base: str | None = None,
 ) -> str:
+    """`parent`: the chain it starts on (spec tracerworks-dev#59), told so —
+    with `base`, the project's base branch its pull request goes to."""
     lines = [
         f"Repository: {repo}",
         f"Chantier: #{spec} — {title}",
@@ -54,6 +62,9 @@ def primer(
         ]
     if head:
         lines += [f"Ticket de tête d'après GitHub : {head}", ""]
+    if parent is not None:
+        assert base is not None, "a chained primer names the base branch"
+        lines += [_chained(parent, base), ""]
     if carried:
         flags = " ".join(f"--label {label}" for label in carried)
         lines += [
@@ -81,6 +92,22 @@ def primer(
         *(f"- {_filled(rule, branch)}" for rule in rules),
     ]
     return "\n".join(lines) + "\n"
+
+
+def _chained(chain: Chain, base: str) -> str:
+    """Its branch starts from its parent's, not merged yet (tracerworks-dev#62)."""
+    pull, head = chain.pull, chain.pull.head[:9]
+    return (
+        f"Ta branche part de celle de la spec #{chain.parent} (`{pull.branch}`,"
+        f" PR #{pull.number}, prête, pas encore fusionnée : elle passe par la file"
+        f" de fusion) : tu construis sur son code, depuis sa tête `{head}`. Ne"
+        f" fusionne ni `{base}` ni la branche de la spec #{chain.parent} à la"
+        " main, et n'attends pas sa fusion : ton travail propre se lit par"
+        f" `git log {head}..HEAD`. À la fin, ouvre ta PR prête sur `{base}` comme"
+        " d'habitude : le verrou de la file la garde dehors jusqu'à la fusion de"
+        f" #{pull.number}, puis tracerworks la met à jour avec `{base}` ; un conflit"
+        " ou un rouge te fera reprendre."
+    )
 
 
 def _filled(rule: str, branch: str) -> str:

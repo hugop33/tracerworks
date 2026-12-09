@@ -1,0 +1,119 @@
+'use client'
+
+import { useConstant, useFramework } from 'common'
+import { useEffect, useRef, type PropsWithChildren } from 'react'
+
+import { CommandContext } from '../internal/Context'
+import { initCommandsState } from '../internal/state/commandsState'
+import { initPagesState } from '../internal/state/pagesState'
+import { initQueryState } from '../internal/state/queryState'
+import { initViewState } from '../internal/state/viewState'
+import {
+  useCommandMenuTelemetry,
+  type CommandMenuTelemetryCallback,
+} from './hooks/useCommandMenuTelemetry'
+import { CommandMenuTelemetryContext } from './hooks/useCommandMenuTelemetryContext'
+import {
+  useCommandMenuOpen,
+  useResetCommandMenu,
+  useSetCommandMenuOpen,
+  useToggleCommandMenu,
+} from './hooks/viewHooks'
+
+const CommandProviderInternal = ({ children }: PropsWithChildren) => {
+  const combinedState = useConstant(() => ({
+    commandsState: initCommandsState(),
+    pagesState: initPagesState(),
+    queryState: initQueryState(),
+    viewState: initViewState(),
+  }))
+
+  return <CommandContext.Provider value={combinedState}>{children}</CommandContext.Provider>
+}
+
+// This is a component not a hook so it can access the wrapping context.
+const CommandShortcut = ({
+  openKey,
+  app,
+  onTelemetry,
+}: {
+  openKey: string
+  app?: 'studio' | 'docs' | 'www'
+  onTelemetry?: CommandMenuTelemetryCallback
+}) => {
+  const toggleOpen = useToggleCommandMenu()
+  const isOpen = useCommandMenuOpen()
+  const { sendTelemetry } = useCommandMenuTelemetry({
+    app: app ?? 'studio',
+    onTelemetry,
+  })
+
+  useEffect(() => {
+    if (openKey === '') return
+
+    const handleKeydown = (evt: KeyboardEvent) => {
+      const usesPrimaryModifier = evt.metaKey || evt.ctrlKey
+      const otherModifiersActive = evt.altKey || evt.shiftKey
+      if (evt.key === openKey && usesPrimaryModifier && !otherModifiersActive) {
+        evt.preventDefault()
+        toggleOpen()
+        !isOpen && sendTelemetry('keyboard_shortcut')
+      }
+    }
+
+    document.addEventListener('keydown', handleKeydown)
+
+    return () => document.removeEventListener('keydown', handleKeydown)
+  }, [isOpen, openKey, sendTelemetry, toggleOpen])
+
+  return null
+}
+
+// Renders `children` as its only output so they keep a stable position in the tree. As a sibling
+// of other elements, a child that switches between one element and a fragment would remount.
+function CloseOnNavigation({ children }: PropsWithChildren) {
+  const setIsOpen = useSetCommandMenuOpen()
+  const resetCommandMenu = useResetCommandMenu()
+
+  // Hash-only changes (e.g. Back from `/careers#positions`) aren't navigations, so ignore the fragment.
+  const path = useFramework().asPath?.split('#')[0]
+  const previousPathRef = useRef(path)
+
+  useEffect(() => {
+    if (previousPathRef.current === path) return
+    previousPathRef.current = path
+    setIsOpen(false)
+    resetCommandMenu()
+  }, [path, resetCommandMenu, setIsOpen])
+
+  return children
+}
+
+interface CommandProviderProps extends PropsWithChildren {
+  /**
+   * The keyboard shortcut that opens the command menu when used in
+   * combination with the meta key.
+   *
+   * Defaults to `k`. Pass an empty string to disable the keyboard shortcut.
+   */
+  openKey?: string
+  /**
+   * The app where the command menu is being used
+   */
+  app?: 'studio' | 'docs' | 'www'
+  /**
+   * Optional callback to send telemetry events
+   */
+  onTelemetry?: CommandMenuTelemetryCallback
+}
+
+const CommandProvider = ({ children, openKey, app, onTelemetry }: CommandProviderProps) => (
+  <CommandProviderInternal>
+    <CommandMenuTelemetryContext.Provider value={{ app: app ?? 'studio', onTelemetry }}>
+      <CommandShortcut openKey={openKey ?? 'k'} app={app} onTelemetry={onTelemetry} />
+      <CloseOnNavigation>{children}</CloseOnNavigation>
+    </CommandMenuTelemetryContext.Provider>
+  </CommandProviderInternal>
+)
+
+export { CommandProvider }

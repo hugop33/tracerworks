@@ -1,0 +1,31 @@
+--- a/packages/ui-patterns/src/Chart/index.tsx
++++ b/packages/ui-patterns/src/Chart/index.tsx
+@@ -578,6 +578,10 @@
+ 
+ const ChartSparkline = React.forwardRef<HTMLDivElement, ChartSparklineProps>(
+   ({ className, data, dataKey, ...props }, ref) => {
++    // Local patch (ui-chart-sparkline-gradient-id.patch): one gradient id per
++    // sparkline — a table of them drew several `#sparklineGradient` in one page.
++    const gradient = `sparklineGradient${React.useId().replace(/[^a-zA-Z0-9]/g, '')}`
++
+     if (!data || data.length === 0) {
+       return null
+     }
+@@ -587,7 +591,7 @@
+         <ResponsiveContainer width="100%" height="100%" className="relative">
+           <AreaChart data={data} margin={{ top: 5, left: 0, right: 0, bottom: 0 }}>
+             <defs>
+-              <linearGradient id="sparklineGradient" x1="0" y1="0" x2="0" y2="1">
++              <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
+                 <stop offset="5%" stopColor="var(--primary-bright)" stopOpacity={0.8} />
+                 <stop offset="95%" stopColor="var(--primary-bright)" stopOpacity={0} />
+               </linearGradient>
+@@ -596,7 +600,7 @@
+             <Area
+               type="step"
+               dataKey={dataKey || 'value'}
+-              fill="url(#sparklineGradient)"
++              fill={`url(#${gradient})`}
+               fillOpacity={0.1}
+               stroke="var(--primary-bright)"
+               strokeWidth={1.5}

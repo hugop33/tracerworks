@@ -106,13 +106,17 @@ def render_text(
     entered: Mapping[int, int],
     nudged: Mapping[int, str] | None = None,
     levels: Mapping[int, dict[str, Any]] | None = None,
+    machine: bool = True,
 ) -> str:
+    """`machine`: with the machine's lines — the pause first, the runner,
+    memory, provider and quota last; a machine of several projects says
+    them once, after its projects (spec tracerworks-dev#3)."""
     from tracerworks import merge_queue
 
     nudged = nudged or {}
     levels = levels or {}
     # first, so that a factory starting nothing is not taken for broken (#2192)
-    lines = [texts.QUEUE_PAUSED_LINE] if state.queue_paused else []
+    lines = [texts.QUEUE_PAUSED_LINE] if state.queue_paused and machine else []
     for worker in workers:
         where = []
         if worker.worktree is not None:
@@ -140,17 +144,35 @@ def render_text(
         lines += shop.describe({n: st.describe() for n, st in states.items()})
         lines += shop.describe_waits()
     lines += merge_queue.describe(queue, now)
-    lines.append(
-        " · ".join(
-            [
-                runner.describe(),
-                describe_memory(memory_mb),
-                texts.PROVIDER.format(name=state.provider),
-                describe_quota(state),
-            ]
-        )
-    )
+    if machine:
+        lines.append(machine_line(runner, memory_mb, state))
     return "\n".join(lines)
+
+
+def machine_line(runner: RunnerStatus, memory_mb: int | None, state: State) -> str:
+    """The machine's: its runners, its memory, the provider, the quota."""
+    return " · ".join(
+        [
+            runner.describe(),
+            describe_memory(memory_mb),
+            texts.PROVIDER.format(name=state.provider),
+            describe_quota(state),
+        ]
+    )
+
+
+def machine_json(
+    runner: RunnerStatus, memory_mb: int | None, state: State
+) -> dict[str, Any]:
+    """The machine's keys of `status --json`."""
+    return {
+        "runner": {"name": runner.name, "status": runner.status, "busy": runner.busy},
+        "available_memory_mb": memory_mb,
+        "provider": state.provider,
+        "claude_weekly_used": state.claude_weekly_used,
+        "claude_weekly_cap": state.claude_weekly_cap,
+        "queue_paused": state.queue_paused,
+    }
 
 
 def render_json(
@@ -166,7 +188,9 @@ def render_json(
     entered: Mapping[int, int],
     nudged: Mapping[int, str] | None = None,
     levels: Mapping[int, dict[str, Any]] | None = None,
+    machine: bool = True,
 ) -> str:
+    """`machine`: with the machine's keys (`machine_json`)."""
     from tracerworks import merge_queue
 
     nudged = nudged or {}
@@ -210,16 +234,7 @@ def render_json(
     return json.dumps(
         {
             "workers": [worker_json(w) for w in workers],
-            "runner": {
-                "name": runner.name,
-                "status": runner.status,
-                "busy": runner.busy,
-            },
-            "available_memory_mb": memory_mb,
-            "provider": state.provider,
-            "claude_weekly_used": state.claude_weekly_used,
-            "claude_weekly_cap": state.claude_weekly_cap,
-            "queue_paused": state.queue_paused,
+            **(machine_json(runner, memory_mb, state) if machine else {}),
             # None: the order unreadable (said on stderr)
             **view_json(shop, {n: st.describe() for n, st in states.items()}),
             # the merge queue (#1714); None: the history base unreadable

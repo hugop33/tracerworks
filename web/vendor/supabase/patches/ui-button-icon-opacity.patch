@@ -1,0 +1,42 @@
+--- a/packages/ui/src/components/Button/Button.tsx
++++ b/packages/ui/src/components/Button/Button.tsx
+@@ -143,7 +143,7 @@
+       xxxlarge: '[&_svg]:h-[42px] [&_svg]:w-[42px]',
+     },
+     variant: {
+-      primary: 'text-primary-solid-foreground/50',
++      primary: 'text-primary-solid-foreground opacity-50',
+       default: 'text-foreground-lighter',
+       secondary: 'text-background',
+       alternative: 'text-foreground-lighter',
+@@ -151,8 +151,8 @@
+       dashed: 'text-foreground-lighter',
+       link: 'text-primary',
+       text: 'text-foreground-lighter',
+-      danger: 'text-destructive-foreground/50',
+-      warning: 'text-warning-foreground/50',
++      danger: 'text-destructive-foreground opacity-50',
++      warning: 'text-warning-foreground opacity-50',
+     },
+   },
+ })
+@@ -161,7 +161,7 @@
+ const loadingVariants = cva('', {
+   variants: {
+     variant: {
+-      primary: 'text-primary-solid-foreground/50',
++      primary: 'text-primary-solid-foreground',
+       default: 'text-foreground-lighter',
+       secondary: 'text-background',
+       alternative: 'text-foreground-lighter',
+@@ -169,8 +169,8 @@
+       dashed: 'text-foreground-lighter',
+       link: 'text-primary',
+       text: 'text-foreground-muted',
+-      danger: 'text-destructive-foreground/50',
+-      warning: 'text-warning-foreground/50',
++      danger: 'text-destructive-foreground',
++      warning: 'text-warning-foreground',
+     },
+     loading: {
+       default: '',

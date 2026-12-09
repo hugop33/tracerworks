@@ -29,7 +29,7 @@ from tests.tracerworks.test_start_stop import (
     issue_answer,
     make_env,
 )
-from tracerworks import order, parking, store
+from tracerworks import background, order, parking, store
 from tracerworks.cli import EXIT_OK, EXIT_REFUSED, Env, _preemptible, run
 from tracerworks.observe import Worker, WorkerState
 from tracerworks.order import Factory, Role
@@ -178,9 +178,32 @@ def test_a_session_closes_for_a_red_only_at_a_safe_point(
     state: WorkerState, in_dev_for: int, red_for: int | None, safe: bool
 ) -> None:
     red_since = None if red_for is None else NOW - red_for
-    assert _preemptible(worker(state), NOW - in_dev_for, red_since, NOW) is safe
-    assert not _preemptible(worker(state, window=False), None, NOW - 3600, NOW)
-    assert not _preemptible(None, None, NOW - 3600, NOW)
+    free = background.FREE
+    assert _preemptible(worker(state), NOW - in_dev_for, red_since, NOW, free) is safe
+    assert not _preemptible(worker(state, window=False), None, NOW - 3600, NOW, free)
+    assert not _preemptible(None, None, NOW - 3600, NOW, free)
+    # past the cap, a job holds nothing: today's rules (spec tracerworks-dev#101)
+    past = background.Verdict(held=False, minutes=61, cap=60)
+    assert _preemptible(worker(state), NOW - in_dev_for, red_since, NOW, past) is safe
+
+
+@pytest.mark.parametrize(
+    "state", [WorkerState.WAITING, WorkerState.ASKING, WorkerState.WORKING]
+)
+@pytest.mark.parametrize(
+    "job",
+    [
+        background.Verdict(held=True, minutes=12, cap=60),  # 01/12's replay
+        background.Verdict(held=True, minutes=None, cap=60),  # the footer's shell
+    ],
+    ids=["its scope", "its footer"],
+)
+def test_a_worker_waiting_on_its_background_job_is_never_a_safe_point(
+    state: WorkerState, job: background.Verdict
+) -> None:
+    """01/12 (spec tracerworks-dev#101): closing the session kills the job —
+    whatever its state, however long the red has waited."""
+    assert not _preemptible(worker(state), NOW - 3600, NOW - 3600, NOW, job)
 
 
 # --- the order in a pass ------------------------------------------------------------

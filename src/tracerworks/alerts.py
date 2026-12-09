@@ -21,7 +21,13 @@ Evaluated each minute by `serve`'s history cycle, from the history base:
 - a pull request in conflict with the base that no worker carries (#1791);
 - a worktree that vanished outside `clean` (#2077), for a day;
 - a pull request the merge queue sent back, green, because its merge kept
-  failing (#2156), for a day.
+  failing (#2156), for a day;
+- a worker's session that died twice, the second time within hours of its
+  resume (spec tracerworks-dev#24): not resumed, until a `start` or the
+  chantier's end;
+- a pull request the merge queue's lock holds that only a human releases
+  (spec tracerworks-dev#59): the one it waits for closed without merge, or
+  two pull requests containing each other.
 
 ONE MESSAGE PER EPISODE: a condition that becomes true opens an episode and
 sends it; while it stays true nothing more is sent; when it becomes false
@@ -54,13 +60,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tracerworks import store, texts, worker_token
 from tracerworks.budget import ABOVE, low
 from tracerworks.strays import Stray
+
+if TYPE_CHECKING:
+    from tracerworks.session_death import Twice
 
 NEEDS_HUMAN_AFTER = 30 * 60
 ASKING_AFTER = 5 * 60
@@ -75,25 +85,30 @@ Send = Callable[[str], None]  # raises `AlertError` when the message did not lea
 class Family:
     """A family of alerts the operator may switch off (#2193): its key in
     the state file (`alerts.<key>`), the first word of its episodes' keys,
-    its label in the Settings tab."""
+    its label in the Settings tab. A chantier's (`chantier`) is switched for
+    each project on its own page (spec tracerworks-dev#123); the others are
+    the machine's."""
 
     key: str
     prefix: str
     label: str
+    chantier: bool = True
 
 
 FAMILIES: tuple[Family, ...] = (
     Family("waiting", "waiting", "A worker waiting for you"),
     Family("asking", "asking", "A worker stopped on a permission prompt"),
-    Family("claude", "claude", "Claude quota"),
-    Family("actions", "actions", "GitHub Actions minutes"),
-    Family("disk", "disk", "Disk"),
-    Family("stray", "stray", "A stray process"),
+    Family("claude", "claude", "Claude quota", chantier=False),
+    Family("actions", "actions", "GitHub Actions minutes", chantier=False),
+    Family("disk", "disk", "Disk", chantier=False),
+    Family("stray", "stray", "A stray process", chantier=False),
     Family("ci", "ci", "The base branch's CI red"),
     Family("conflict", "conflict", "A pull request in conflict"),
     Family("vanished", "vanished", "A worktree vanished"),
     Family("merge_failed", "merge-failed", "A pull request sent back by the queue"),
     Family("parked_red", "parked-red", "A red nobody resumed"),
+    Family("session_twice", "session-twice", "A worker's session that died twice"),
+    Family("held", "held", "A pull request the merge queue's lock holds"),
 )
 
 
@@ -109,9 +124,31 @@ def muted(telegram: bool, off: frozenset[str]) -> frozenset[str]:
     return frozenset(f.key for f in FAMILIES) if not telegram else off
 
 
-def _muted(key: str, silent: frozenset[str]) -> bool:
-    family = family_of(key)
-    return family is not None and family.key in silent
+@dataclass(frozen=True)
+class Silence:
+    """The episodes not sent (#2193): every family's in `off` — the
+    machine's, and a chantier's of a project not listed —, a chantier's
+    family by its project's own switches (`projects`, by repository: spec
+    tracerworks-dev#123)."""
+
+    off: frozenset[str] = frozenset()
+    projects: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def mutes(self, key: str, project: str | None) -> bool:
+        family = family_of(key)
+        if family is None:
+            return False
+        if family.chantier and project is not None and project in self.projects:
+            return family.key in self.projects[project]
+        return family.key in self.off
+
+
+def _silence(silent: frozenset[str] | Silence) -> Silence:
+    return silent if isinstance(silent, Silence) else Silence(silent)
+
+
+def _muted(key: str, silent: frozenset[str] | Silence, project: str | None) -> bool:
+    return _silence(silent).mutes(key, project)
 
 
 class AlertError(RuntimeError):
@@ -143,9 +180,21 @@ def conditions(
     conflicts: Sequence[tuple[int, int]] | None = None,
     vanished: Sequence[tuple[int, int]] | None = None,
     merge_failed: Sequence[tuple[int, str]] | None = None,
+    twice: Sequence[Twice] | None = None,
+    held: Sequence[tuple[int, int, str]] | None = None,
+    machine: bool = True,
+    named: bool = False,
+    account: str | None = None,
 ) -> tuple[list[Condition], set[str]]:
     """What is alarming now, and the key families that could be read (a
     family that could not be read leaves its episodes as they are).
+
+    On a machine of several projects (spec tracerworks-dev#3), each
+    project's recorder says its own; `machine`: this one says the
+    machine's too — the Claude quota, the disk —, and `named`: those say
+    they are the machine's, as a project's says its repository; `account`:
+    on a machine of several owner accounts, the project's — the minutes its
+    budget reads.
 
     `blocked`: the issues carrying the label whose chantier's worker is at
     rest, each with the time it was first seen so; None when the workers or
@@ -175,7 +224,16 @@ def conditions(
     (spec, last seen); None, not read.
 
     `merge_failed`: the pull requests the merge queue sent back, green, for
-    their merge errors in the last day (#2156) — (pull, why); None, not read."""
+    their merge errors in the last day (#2156) — (pull, why); None, not read.
+
+    `twice`: the chantiers in the order whose worker's session died twice,
+    the second time within `[waits] death_again_minutes` of its resume (spec
+    tracerworks-dev#24); None, not read.
+
+    `held`: the pull requests the merge queue's lock holds that only a human
+    releases (spec tracerworks-dev#59) — (pull, holder, why): `closed`, the
+    holder closed without merge; `both`, each containing the other; None,
+    not read."""
     alarming: list[Condition] = []
     known: set[str] = set()
     # a worker waiting for the operator: the label's episodes are read each
@@ -261,6 +319,23 @@ def conditions(
                     texts.ALERT_VANISHED.format(spec=spec, seen=seen, project=project),
                 )
             )
+    if twice is not None:
+        known.add(f"session-twice {project}")
+        for dead in twice:
+            alarming.append(
+                Condition(
+                    f"session-twice {project} #{dead.spec}",
+                    project,
+                    texts.ALERT_SESSION_TWICE.format(
+                        spec=dead.spec,
+                        first=_utc(dead.first.died_at),
+                        second=_utc(dead.second.died_at),
+                        minutes=dead.after_resume // 60,
+                        cause=dead.said_cause,
+                        project=project,
+                    ),
+                )
+            )
     if merge_failed is not None:
         known.add(f"merge-failed {project}")
         for pull, reason in merge_failed:
@@ -273,7 +348,24 @@ def conditions(
                     ),
                 )
             )
-    for period, label in texts.ALERT_QUOTA_WINDOWS.items():
+    if held is not None:
+        known.add(f"held {project}")
+        for pull, holder, kind in held:
+            text = (
+                texts.ALERT_HELD_CLOSED if kind == "closed" else texts.ALERT_HELD_BOTH
+            )
+            alarming.append(
+                Condition(
+                    f"held {project} #{pull} for #{holder}",
+                    project,
+                    text.format(
+                        pull=pull, holder=holder, label=human_label, project=project
+                    ),
+                )
+            )
+    # the machine's own, once a machine of several projects names them
+    ours = texts.ALERT_OF_MACHINE if named else ""
+    for period, label in texts.ALERT_QUOTA_WINDOWS.items() if machine else ():
         last = db.execute(
             "SELECT used_percent, resets_at FROM claude_quota_sample"
             " WHERE period = ? ORDER BY seen_at DESC LIMIT 1",
@@ -289,7 +381,8 @@ def conditions(
                     None,
                     texts.ALERT_QUOTA.format(
                         window=label, percent=round(last[0]), threshold=QUOTA_ABOVE
-                    ),
+                    )
+                    + ours,
                 )
             )
     # the GitHub minutes' net (#1296): this month's last reading only — one of
@@ -299,27 +392,35 @@ def conditions(
     if budget_variable is not None:
         reading = db.execute(
             "SELECT used_minutes, included_minutes FROM actions_minutes_sample"
-            " WHERE year = ? AND month = ? ORDER BY read_at DESC LIMIT 1",
-            (today.year, today.month),
+            " WHERE year = ? AND month = ? AND (? IS NULL OR account = ?)"
+            " ORDER BY read_at DESC LIMIT 1",
+            (today.year, today.month, account, account),
         ).fetchone()
     if reading is not None and reading[1] > 0:
-        known.add("actions budget")
+        # its variable is the repository's: on a machine, the project's own
+        budget = f"actions budget {project}" if named else "actions budget"
+        known.add(budget)
         percent = reading[0] / reading[1] * 100
         if low(percent):
             alarming.append(
                 Condition(
-                    "actions budget",
-                    None,
+                    budget,
+                    project if named else None,
                     texts.ALERT_BUDGET.format(
                         percent=percent, threshold=ABOVE, variable=budget_variable
-                    ),
+                    )
+                    + (texts.ALERT_OF_PROJECT.format(project=project) if named else ""),
                 )
             )
-    disk = db.execute(
-        "SELECT disk_used_percent FROM vps_sample WHERE source = 'live'"
-        " AND disk_used_percent IS NOT NULL AND at >= ? ORDER BY at DESC LIMIT 1",
-        (now - 10 * 60,),
-    ).fetchone()
+    disk = (
+        None
+        if not machine
+        else db.execute(
+            "SELECT disk_used_percent FROM vps_sample WHERE source = 'live'"
+            " AND disk_used_percent IS NOT NULL AND at >= ? ORDER BY at DESC LIMIT 1",
+            (now - 10 * 60,),
+        ).fetchone()
+    )
     if disk is not None:
         known.add("disk")
         if disk[0] > DISK_ABOVE:
@@ -327,7 +428,8 @@ def conditions(
                 Condition(
                     "disk",
                     None,
-                    texts.ALERT_DISK.format(percent=disk[0], threshold=DISK_ABOVE),
+                    texts.ALERT_DISK.format(percent=disk[0], threshold=DISK_ABOVE)
+                    + ours,
                 )
             )
     if strays is not None:
@@ -342,7 +444,8 @@ def conditions(
                         name=stray.name,
                         percent=stray.percent,
                         minutes=stray.minutes,
-                    ),
+                    )
+                    + ours,
                 )
             )
     if worker_token_file is not None:
@@ -378,6 +481,10 @@ def conditions(
     return alarming, known
 
 
+def _utc(at: int) -> str:
+    return datetime.fromtimestamp(at, UTC).strftime("%d/%m %H:%M")
+
+
 def _family(key: str, known: set[str]) -> bool:
     return any(key == k or key.startswith(k + " ") for k in known)
 
@@ -387,11 +494,11 @@ def step(
     alarming: list[Condition],
     known: set[str],
     now: float,
-    silent: frozenset[str] = frozenset(),
+    silent: frozenset[str] | Silence = frozenset(),
 ) -> None:
     """Open and close the episodes (in the caller's transaction); sending is
     `send_pending`'s, outside it: a slow Telegram never holds the base. An
-    episode of a family in `silent` opens silenced: never sent (#2193)."""
+    episode of a family `silent` mutes opens silenced: never sent (#2193)."""
     open_ = {
         key: (opened, text)
         for key, opened, text in db.execute(
@@ -406,7 +513,7 @@ def step(
                 "alert",
                 [{"key": condition.key, "project": condition.project,
                   "opened_at": int(now), "text": condition.text,
-                  "silenced": int(_muted(condition.key, silent))}],
+                  "silenced": int(_muted(condition.key, silent, condition.project))}],
             )  # fmt: skip
     for key, (opened, _) in open_.items():
         if key not in wanted and _family(key, known):
@@ -420,19 +527,19 @@ def send_pending(
     db: sqlite3.Connection,
     now: float,
     send: Send | None,
-    silent: frozenset[str] = frozenset(),
+    silent: frozenset[str] | Silence = frozenset(),
 ) -> list[str]:
     if send is None:
         return []
     sent: list[str] = []
     pending = db.execute(
-        "SELECT key, opened_at, text, closed_at, opened_sent_at FROM alert"
+        "SELECT key, opened_at, text, closed_at, opened_sent_at, project FROM alert"
         " WHERE silenced = 0 AND (opened_sent_at IS NULL"
         " OR (closed_at IS NOT NULL AND closed_sent_at IS NULL)) ORDER BY opened_at"
     ).fetchall()
-    for key, opened, text, closed, opened_sent in pending:
+    for key, opened, text, closed, opened_sent, project in pending:
         where = (key, opened)
-        if _muted(key, silent):
+        if _muted(key, silent, project):
             # switched off since (#2193): its « rétabli » never leaves, nor
             # an opening still waiting for Telegram — even switched on again
             db.execute(

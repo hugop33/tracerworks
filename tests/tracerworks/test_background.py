@@ -37,6 +37,7 @@ from tests.tracerworks.test_parking import transcripts as transcripts
 from tests.tracerworks.test_start_stop import make_env
 from tracerworks import background, parking
 from tracerworks.cli import EXIT_OK, run
+from tracerworks.conventions import Conventions
 
 #: #501's scope, as `clean`'s settings name it (`tracerworks-worker-<n>-<time>`)
 SCOPE_501 = f"{AGENTS}/tracerworks-worker-501-1793300000.scope"
@@ -49,6 +50,19 @@ def lay_out(root: Path, session_minutes: float = 600) -> Path:
     root.joinpath("uptime").write_text(f"{UPTIME} 9000000.00\n")
     process(root, 100, ["claude", "--permission-mode", "auto"], minutes=session_minutes)
     return root
+
+
+def job_in_scope(
+    root: Path, conventions: Conventions, spec: int, minutes: float, pid: int = 300
+) -> None:
+    """#spec's session (`pid`) in its scope, a job of `minutes` launched by it
+    (`pid` + 1) — 01/12's replay (spec tracerworks-dev#101)."""
+    if not root.exists():
+        root.mkdir()
+        root.joinpath("uptime").write_text(f"{UPTIME} 9000000.00\n")
+    scope = f"{AGENTS}/{conventions.unit_prefix}{spec}-1793300000.scope"
+    process(root, pid, ["claude", "--permission-mode", "auto"], scope, minutes=600)
+    process(root, pid + 1, SNAPSHOT_SHELL, scope, minutes=minutes, parent=pid)
 
 
 @pytest.fixture
@@ -109,6 +123,41 @@ def test_an_older_scope_of_the_same_spec_is_not_its_session(proc: Path) -> None:
     process(proc, 51, SNAPSHOT_SHELL, old, minutes=800, parent=50)
     process(proc, 200, SNAPSHOT_SHELL, minutes=5, parent=100)
     assert jobs(proc) == [5 * 60]
+
+
+# --- the one reading: held, free, or past the cap (spec tracerworks-dev#101) --------
+
+
+@pytest.mark.parametrize(
+    ("job_minutes", "spec", "footer", "expected"),
+    [
+        (12, 1958, False, background.Verdict(held=True, minutes=12, cap=60)),
+        (60, 1958, False, background.Verdict(held=False, minutes=60, cap=60)),
+        (None, 1958, True, background.FREE),  # its scope says none: no footer
+        (None, 1959, True, background.Verdict(held=True, minutes=None, cap=60)),
+        (None, 1959, False, background.FREE),  # no scope, no shell in the footer
+    ],
+    ids=["under the cap", "at the cap", "no job", "footer's shell", "nothing"],
+)
+def test_one_verdict_for_parking_preempting_and_setting_aside(
+    proc: Path,
+    job_minutes: float | None,
+    spec: int,
+    footer: bool,
+    expected: background.Verdict,
+) -> None:
+    if job_minutes is not None:
+        process(proc, 200, SNAPSHOT_SHELL, minutes=job_minutes, parent=100)
+    asked: list[bool] = []
+
+    def pane() -> bool:
+        asked.append(True)
+        return footer
+
+    found = background.verdict(proc, CONVENTIONS, spec, 60, pane)
+    assert found == expected
+    assert found.past_cap is (expected.minutes == 60)
+    assert bool(asked) is (spec == 1959), "the footer only when the scope is unknown"
 
 
 # --- in clean ----------------------------------------------------------------------

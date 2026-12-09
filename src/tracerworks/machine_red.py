@@ -369,7 +369,7 @@ def tend_unworked(
             pull.draft
             or pull.author not in settings.trusted_logins
             or pull.mergeable == "CONFLICTING"
-            or testing in pull.labels  # the queue's own rule
+            or pull.in_test(testing)  # the queue's own rule
             or (spec is not None and (spec in windows or spec in parked))
             or not pull.checks.failed
             or pull.checks.running

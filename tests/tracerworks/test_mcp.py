@@ -189,6 +189,21 @@ def test_status_is_tracerworks_status_with_its_exit_code(tmp_path: Path) -> None
     assert text_of(result) == f"{expected}\n[exit 0]"
 
 
+def test_status_through_the_door_reads_the_settings_in_force(tmp_path: Path) -> None:
+    """Spec tracerworks-dev#123: the door's `status` reads the state file as
+    the relauncher does — the pause set in the tab says first, a project set
+    aside does not stop it."""
+    env = env_for(recorded_world(), tmp_path)
+    env.settings.state_file.write_text(
+        "queue:\n  paused: true\nchains:\n  gone: true\n"
+    )
+    result = call(env, "status")
+    assert result["isError"] is False
+    text = text_of(result)
+    assert text.splitlines()[0] == "QUEUE PAUSED (settings): start-next starts nothing"
+    assert "settings of 'gone', a project this machine does not serve" in text
+
+
 def test_history_is_tracerworks_history(tmp_path: Path) -> None:
     env = env_for(recorded_world(), tmp_path)
     code, expected = direct(env, ["history", "10"])

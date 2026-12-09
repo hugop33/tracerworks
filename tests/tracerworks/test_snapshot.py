@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from tests.tracerworks.control_world import PR_FIELDS, PULLS, control_world
+from tests.tracerworks.control_world import PR_FIELDS, PULLS, check, control_world, pr
 from tests.tracerworks.fakes import (
     ROOT,
     TMUX,
@@ -37,21 +37,31 @@ from tests.tracerworks.fakes import (
     recorded_world,
     target,
 )
-from tests.tracerworks.history_world import RELAUNCHER_LOG, history_world
+from tests.tracerworks.history_world import history_world
 from tests.tracerworks.test_usage import _worktree_logs
 from tracerworks import machine_red, order, parking, store
+from tracerworks.build_cache import CLOSED_KEPT_FOR, BuildCache, ClosedKept
 from tracerworks.cli import EXIT_OK, Env, run
 from tracerworks.control import Memo
 from tracerworks.frontier import BodyRules, Queue, parse_issues
+from tracerworks.natures import Natures
 from tracerworks.observe import WorkerState
-from tracerworks.settings import Waits
-from tracerworks.snapshot import Red, build_snapshot, red_holder
+from tracerworks.process import Runner
+from tracerworks.settings import Settings, Waits
+from tracerworks.snapshot import (
+    Red,
+    build_snapshot,
+    ci_mode_of,
+    quick_snapshot,
+    red_holder,
+    said_labels,
+)
 from tracerworks.state_file import State
 
 NOW = 1790413800.0
 REPO = "owner/repo"
 FIELDS = "number,title,body,labels,assignees,author,createdAt"
-CLOSED_FIELDS = "number,title,body,labels,assignees,author,closedAt"
+ISSUE_FIELDS = "number,title,body,labels,assignees,author"
 RULES = BodyRules(["Parent"], ["Dépend de", "Depends on", "Blocked by"])
 QUEUE = Queue(frozenset({"ready-for-agent", "to-launch"}), "priority")
 
@@ -86,15 +96,9 @@ OPEN = [
     issue(530, "Spec — Mort", labels=("ready-for-agent",)),
 ]
 CLOSED = [
-    {
-        **issue(502, "Console (1/3) — API", "Parent : #501"),
-        "closedAt": "2026-09-25T20:00:00Z",
-    },
+    issue(502, "Console (1/3) — API", "Parent : #501"),
     issue(999, "Autre chose", "Parent : #900. Voir aussi #501"),
-    {
-        **issue(611, "Relance (1/2) — job", "Parent : #610"),
-        "closedAt": "2026-09-20T20:00:00Z",
-    },
+    issue(611, "Relance (1/2) — job", "Parent : #610"),
 ]
 #: Specs without a worker, and issues nobody labelled.
 WAITING_AND_QUEUE = [
@@ -146,7 +150,7 @@ def closed_list(fake: FakeRunner, **answer: Any) -> None:
         "--limit",
         "2000",
         "--json",
-        CLOSED_FIELDS,
+        ISSUE_FIELDS,
         **answer,
     )
 
@@ -242,37 +246,47 @@ def github_world(fake: FakeRunner) -> FakeRunner:
 RUNNERS = "vps-1, vps-2, vps-3"
 
 
+def world_settings(
+    tmp_path: Path,
+    quotas: dict[str, Any] | None = None,
+) -> Settings:
+    """The recorded world's project, as `snapshot` reads it."""
+    return replace(
+        recorded_settings(tmp_path),
+        runner_name=RUNNERS,
+        **(quotas or {}),
+    )
+
+
 def snapshot(
     fake: FakeRunner,
     tmp_path: Path,
     memo: Memo | None = None,
-    log: str | None = RELAUNCHER_LOG,
     quotas: dict[str, Any] | None = None,
     billing: Any = None,
     cpu: tuple[float, float] | None = None,
     state: State | None = None,
+    runner: Runner | None = None,
+    closed: ClosedKept | None = None,
+    now: float = NOW,
+    kept: BuildCache | None = None,
 ) -> dict[str, Any]:
-    journal = tmp_path / "next.log"
-    if log is not None:
-        journal.write_text(log, encoding="utf-8")
-    settings = replace(
-        recorded_settings(tmp_path),
-        runner_name=RUNNERS,
-        relauncher_log=journal,
-        **(quotas or {}),
-    )
-    env = Env(settings, runner=fake, now=lambda: NOW)
+    """`runner`: `fake`, through `serve`'s wrappers (tracerworks-dev#44)."""
+    settings = world_settings(tmp_path, quotas)
+    env = Env(settings, runner=fake, now=lambda: now)
     state = state or State(claude_weekly_used=42)
     return build_snapshot(
-        fake,
+        runner or fake,
         settings,
         env.tmux,
         state,
-        NOW,
+        now,
         transcripts=tmp_path / "projects",
         memo=memo,
         billing=billing,
         cpu=cpu,
+        closed_kept=closed,
+        titles_kept=None if kept is None else kept.titles,
     )
 
 
@@ -753,6 +767,139 @@ def test_a_parked_pull_request_in_conflict_is_never_a_light_check(
     assert worker["phase_text"] == "parked (PR #815 in conflict, not resumed yet)"
 
 
+def test_a_parked_chantier_held_by_the_lock_says_whose_merge_it_waits_for(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#59: #815 contains #812's work, held out of the
+    merge queue; its light lane running is no « light check »."""
+    from tests.tracerworks.queue_world import hold
+
+    settings = recorded_settings(tmp_path)
+    parking.park(settings, 520, None, 815, 0)
+    hold(settings, 815, 812)
+    fake = github_world(recorded_world())
+    running = [{"__typename": "CheckRun", "name": "checks", "status": "IN_PROGRESS"}]
+    pulls = [
+        {**p, "statusCheckRollup": running} if p["number"] == 815 else p for p in PULLS
+    ]
+    fake.answer(
+        "gh", "pr", "list", "-R", REPO, "--state", "open", "--limit", "100",
+        "--json", PR_FIELDS, stdout=json.dumps(pulls),
+    )  # fmt: skip
+    data = snapshot(fake, tmp_path)
+    worker = workers_of(data)[520]
+    assert (worker["phase"], worker["phase_cause"]) == (
+        "parked",
+        "parked: held by the lock",
+    )
+    assert worker["phase_reason"] == "waits for #812 to merge"
+    assert data["merge_queue"]["held"] == [{"pull": 815, "for": [812], "closed": []}]
+
+
+def green_815() -> FakeRunner:
+    """The world, #815 green — as GitHub still lists it the minute after the
+    queue merged it."""
+    green = [
+        {"__typename": "CheckRun", "name": "checks", "status": "COMPLETED",
+         "conclusion": "SUCCESS"}
+    ]  # fmt: skip
+    fake = github_world(recorded_world())
+    pulls = [
+        {**p, "statusCheckRollup": green} if p["number"] == 815 else p for p in PULLS
+    ]
+    fake.answer(
+        "gh", "pr", "list", "-R", REPO, "--state", "open", "--limit", "100",
+        "--json", PR_FIELDS, stdout=json.dumps(pulls),
+    )  # fmt: skip
+    return fake
+
+
+def test_a_pull_request_the_queue_merged_is_delivered_at_once(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#81 (01/12, #2867): the queue merged #815, GitHub
+    still lists it open — the card is Delivered, never Light check."""
+    from tests.tracerworks.queue_world import left
+
+    settings = recorded_settings(tmp_path)
+    parking.park(settings, 520, None, 815, 0)
+    worker = workers_of(snapshot(green_815(), tmp_path))[520]
+    assert worker["phase"] == "light_check", "the counter-proof: no exit yet"
+    left(settings, 815)
+    worker = workers_of(snapshot(green_815(), tmp_path))[520]
+    assert (worker["phase"], worker["phase_text"]) == ("done", "done (PR #815 merged)")
+
+
+def test_a_pull_request_merged_out_of_the_queue_keeps_the_path_of_before(
+    tmp_path: Path,
+) -> None:
+    """« hors-file »: no exit merged from the queue — GitHub's state decides,
+    as before."""
+    from tests.tracerworks.queue_world import left
+
+    settings = recorded_settings(tmp_path)
+    parking.park(settings, 520, None, 815, 0)
+    left(settings, 815, "gone")
+    worker = workers_of(snapshot(green_815(), tmp_path))[520]
+    assert worker["phase"] == "light_check"
+
+
+def delivered_816(data: dict[str, Any]) -> list[dict[str, Any]]:
+    return [d for d in data["delivered"] if d["kind"] == "pr" and d["number"] == 816]
+
+
+def test_a_pull_request_without_worker_the_queue_merged_is_delivered_at_once(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#88 (01/12): the queue merged #816, a
+    pull request of no chantier, GitHub still lists it open — out of the
+    open pull requests, in Delivered with its title, once."""
+    from tests.tracerworks.queue_world import left
+
+    settings = recorded_settings(tmp_path)
+    data = snapshot(green_815(), tmp_path)
+    open_ = [p["number"] for p in data["control"]["pull_requests"]]
+    assert 816 in open_, "the counter-proof: no exit yet"
+    assert delivered_816(data) == []
+    left(settings, 816)
+    data = snapshot(green_815(), tmp_path)
+    assert 816 not in [p["number"] for p in data["control"]["pull_requests"]]
+    [line] = delivered_816(data)
+    assert (line["title"], line["at"], line["spec"]) == ("PR 816", 1, None)
+    assert line["url"] == f"https://github.com/{REPO}/pull/816"
+
+
+def test_a_pull_request_the_queue_merged_github_lists_merged_is_delivered_once(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#88: GitHub's list of merges has #816 already —
+    one line, GitHub's."""
+    from tests.tracerworks.history_world import MERGED_FIELDS, merged
+    from tests.tracerworks.queue_world import left
+
+    left(recorded_settings(tmp_path), 816)
+    fake = green_815()
+    fake.answer(
+        "gh", "pr", "list", "-R", REPO, "--state", "merged", "--limit", "100",
+        "--json", MERGED_FIELDS,
+        stdout=json.dumps([merged(816, "2026-09-26T07:30:00Z", "docs/runbook")]),
+    )  # fmt: skip
+    [line] = delivered_816(snapshot(fake, tmp_path))
+    assert line["at"] == int(datetime(2026, 9, 26, 7, 30, tzinfo=UTC).timestamp())
+
+
+def test_a_merged_pull_request_no_longer_listed_open_is_never_invented(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#88: its title unknown, GitHub shows it next pass."""
+    from tests.tracerworks.queue_world import left
+
+    left(recorded_settings(tmp_path), 999)
+    assert [
+        d for d in snapshot(green_815(), tmp_path)["delivered"] if d["number"] == 999
+    ] == []
+
+
 def test_the_snapshot_carries_the_order_as_status_reads_it(tmp_path: Path) -> None:
     """#1823: #520 in CI entered first, then #510 and #501 in development;
     #530 (dead) has no entry yet — ranked at the snapshot's instant, nothing
@@ -825,7 +972,41 @@ def test_a_chantier_set_aside_says_for_whom(tmp_path: Path) -> None:
         "session": "0f1e2d3c-4b5a-4968-8776-655443322110",
         "for": 501,
         "set_aside_at": 99,
+        "ticket": None,
+        "blocker": None,
     }
+
+
+def test_a_chantier_set_aside_for_a_merge_says_what_it_waits_for(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#75: its card's padlock and line, from its row."""
+    settings = recorded_settings(tmp_path)
+    session = "0f1e2d3c-4b5a-4968-8776-655443322110"
+    order.set_aside(settings, 520, session, 501, 99, (521, 503))
+    order.enter(settings, 520, 0)
+    workers = workers_of(snapshot(github_world(recorded_world()), tmp_path))
+
+    assert workers[520]["waits"] == {"ticket": 521, "blocker": 503, "spec": 501}
+    assert workers[520]["phase_text"] == (
+        "parked (set aside for #501: #521 waits for #503 (#501) to merge)"
+    )
+    assert workers[501]["waits"] is None
+
+
+def test_a_chantier_whose_session_ended_says_so_in_the_workshop(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#24: its entry, its worktree, no window nor row —
+    no one stopped it; #520 without an entry was stopped."""
+    settings = recorded_settings(tmp_path)
+    order.enter(settings, 520, 0)
+    workers = workers_of(snapshot(github_world(recorded_world()), tmp_path))
+
+    assert (workers[520]["rank"], workers[520]["role"]) == (1, "session_ended")
+    assert workers[520]["phase_text"] == (
+        "parked (session ended, resumed at the next free session)"
+    )
 
 
 def test_an_unreadable_order_is_unknown_never_room(tmp_path: Path) -> None:
@@ -895,8 +1076,95 @@ def test_a_spec_shows_its_start_its_tickets_and_its_fraction(tmp_path: Path) -> 
         "done": 0,
         "total": 0,
         "open_tickets": 0,
+        "waits": None,
         "waits_launch": False,  # nothing delivered yet: not a tranche waiting
     }
+
+
+def queue_waiting_world(state: State | None = None) -> FakeRunner:
+    """#640's ticket #642 waits for #511 (a ticket of #510); #650's ticket
+    #651 for the pull request #817 (of #501); #660's ticket #661 for #502,
+    a closed ticket of #501."""
+    fake = github_world(recorded_world())
+    waiting = [
+        issue(640, "Spec — Attend un ticket", labels=("ready-for-agent", "to-launch")),
+        issue(641, "Attend (1/2)", "Parent : #640"),
+        issue(642, "Attend (2/2)", "Parent : #640. Blocked by: #641, #511"),
+        issue(650, "Spec — Attend une PR", labels=("ready-for-agent", "to-launch")),
+        issue(651, "PR (1/1)", "Parent : #650. Blocked by: #817"),
+        issue(660, "Spec — Attend un fermé", labels=("ready-for-agent", "to-launch")),
+        issue(661, "Fermé (1/1)", "Parent : #660. Blocked by: #502"),
+    ]
+    fake.answer(
+        "gh", "issue", "list", "-R", REPO, "--state", "open", "--limit", "1000",
+        "--json", FIELDS, stdout=json.dumps(OPEN + WAITING_AND_QUEUE + waiting),
+    )  # fmt: skip
+    return fake
+
+
+def test_a_resting_worker_whose_tickets_all_wait_says_for_what(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#75: #510 at rest, its #511 waiting for #503 (a
+    ticket of #501), its #512 for #511 — what the card says before `clean`
+    sets it aside."""
+    fake = github_world(recorded_world())
+    waiting = issue(511, "Classif (1/2) — modèle", "Parent : #510. Blocked by: #503")
+    opened = [waiting if i["number"] == 511 else i for i in OPEN]
+    fake.answer(
+        "gh", "issue", "list", "-R", REPO, "--state", "open", "--limit", "1000",
+        "--json", FIELDS, stdout=json.dumps(opened + WAITING_AND_QUEUE),
+    )  # fmt: skip
+    workers = workers_of(snapshot(fake, tmp_path))
+    assert workers[510]["waits"] == {"ticket": 511, "blocker": 503, "spec": 501}
+    assert workers[501]["waits"] is None, "working: nothing said"
+
+
+def test_a_queued_spec_says_which_ticket_waits_for_which_spec(tmp_path: Path) -> None:
+    """Spec tracerworks-dev#75: the padlock of the Queue column, from the
+    snapshot — a ticket, the head or another, a pull request of a chantier."""
+    data = snapshot(queue_waiting_world(), tmp_path)
+    queued = {s["number"]: s for s in data["queue"]}
+    assert queued[640]["waits"] == {"ticket": 642, "blocker": 511, "spec": 510}
+    assert queued[650]["waits"] == {"ticket": 651, "blocker": 817, "spec": 501}
+    assert queued[605]["waits"] is None
+    # chains off: a closed blocker frees, as the frontier reads it
+    assert queued[660]["waits"] is None
+
+
+def test_with_early_start_a_closed_ticket_of_an_open_spec_holds(
+    tmp_path: Path,
+) -> None:
+    """Chains on: #502 closed, #501 still open — the chain's « not yet »."""
+    slug = world_settings(tmp_path).slug
+    state = State(projects={"chains.early_start": {slug: True}})
+    data = snapshot(queue_waiting_world(), tmp_path, state=state)
+    queued = {s["number"]: s for s in data["queue"]}
+    assert queued[660]["waits"] == {"ticket": 661, "blocker": 502, "spec": 501}
+
+
+def test_the_snapshot_reads_the_settings_in_force_as_start_next_does(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#123 (P2): the snapshot `serve` builds reads the
+    state file as `start-next` reads it — the pause, and the project's
+    switch over its file's —; a project set aside is said once."""
+    from tracerworks.cli import snapshot_of
+
+    settings = world_settings(tmp_path)
+    assert settings.early_start is False
+    settings.state_file.write_text(
+        f"queue:\n  paused: true\nchains:\n  {settings.slug}: true\n  gone: false\n"
+    )
+    err = io.StringIO()
+    env = Env(settings, runner=queue_waiting_world(), now=lambda: NOW, err=err)
+    data = snapshot_of(env)
+    assert data["queue_paused"] is True
+    assert data["relauncher"]["refusal"].startswith("queue paused")
+    queued = {s["number"]: s for s in data["queue"]}
+    assert queued[660]["waits"] == {"ticket": 661, "blocker": 502, "spec": 501}
+    snapshot_of(env)
+    assert err.getvalue().count("settings of 'gone'") == 1
 
 
 def test_a_spec_kept_open_without_its_launch_label_says_its_tranche_waits(
@@ -994,6 +1262,27 @@ def test_a_labelled_nature_beats_the_deduced_one(tmp_path: Path) -> None:
     }
 
 
+def test_the_labels_a_place_already_says_come_from_the_project_file(
+    tmp_path: Path,
+) -> None:
+    """Spec tracerworks-dev#130: the app hides on a row the labels its tab or
+    its column says — the natures' and the ready label, as the project file
+    names them, never a list of its own."""
+    assert natured_world(tmp_path)["said_labels"] == [
+        "bug", "idea", "ready-for-agent", "spec", "task", "ticket",
+    ]  # fmt: skip
+    named = replace(
+        world_settings(tmp_path),
+        natures=Natures(
+            *(f"kind:{n}" for n in ("spec", "ticket", "bug", "task", "idea"))
+        ),
+        ready_label="go",
+    )
+    assert said_labels(named) == [
+        "go", "kind:bug", "kind:idea", "kind:spec", "kind:task", "kind:ticket",
+    ]  # fmt: skip
+
+
 def starred_world(tmp_path: Path, starred: set[int]) -> dict[str, Any]:
     """The natured world, plus a queued spec newer than the others; the
     operator's star (#1875) on the issues of `starred`."""
@@ -1067,12 +1356,105 @@ def test_closed_tickets_are_read_since_the_oldest_open_spec(tmp_path: Path) -> N
     )  # fmt: skip
     fake.answer(
         "gh", "issue", "list", "-R", REPO, "--state", "closed", "--limit", "2000",
-        "--search", "created:>=2026-09-01", "--json", CLOSED_FIELDS,
+        "--search", "created:>=2026-09-01", "--json", ISSUE_FIELDS,
         stdout=json.dumps(CLOSED),
     )  # fmt: skip
     data = snapshot(fake, tmp_path)
     assert data["github"]["closed"] == "ok"
     assert workers_of(data)[501]["done"] == 1
+
+
+# --- the closed list, read again only when a ticket closed (#119) -------------
+
+
+def closed_reads(fake: FakeRunner) -> int:
+    return len(fake.ran("gh", "issue", "list", "-R", REPO, "--state", "closed"))
+
+
+def open_list(fake: FakeRunner, issues: list[dict[str, Any]]) -> None:
+    fake.answer(
+        "gh", "issue", "list", "-R", REPO, "--state", "open", "--limit", "1000",
+        "--json", FIELDS, stdout=json.dumps(issues),
+    )  # fmt: skip
+
+
+def test_the_open_list_unchanged_the_closed_one_is_not_asked_again(
+    tmp_path: Path,
+) -> None:
+    """The closed list (~15 s for a large project, spec #117) is kept by serve: the
+    same open issues, the same closed ones — and the same fraction shown."""
+    fake, closed = github_world(recorded_world()), ClosedKept()
+    first = snapshot(fake, tmp_path, closed=closed)
+    second = snapshot(fake, tmp_path, closed=closed, now=NOW + 60)
+    assert closed_reads(fake) == 1
+    assert second["github"]["closed"] == "ok"
+    assert workers_of(second)[501]["done"] == workers_of(first)[501]["done"] == 1
+
+
+def test_a_ticket_gone_from_the_open_list_has_the_closed_one_read_again(
+    tmp_path: Path,
+) -> None:
+    fake, closed = github_world(recorded_world()), ClosedKept()
+    snapshot(fake, tmp_path, closed=closed)
+    open_list(fake, [i for i in OPEN + WAITING_AND_QUEUE if i["number"] != 504])
+    snapshot(fake, tmp_path, closed=closed, now=NOW + 60)
+    assert closed_reads(fake) == 2
+    snapshot(fake, tmp_path, closed=closed, now=NOW + 120)
+    assert closed_reads(fake) == 2  # the new open list is the one compared
+
+
+def test_a_closed_ticket_reopened_has_the_closed_list_read_again(
+    tmp_path: Path,
+) -> None:
+    """#502 back among the open: never counted done meanwhile."""
+    fake, closed = github_world(recorded_world()), ClosedKept()
+    snapshot(fake, tmp_path, closed=closed)
+    reopened = issue(502, "Console (1/3) — API", "Parent : #501")
+    open_list(fake, [*OPEN, *WAITING_AND_QUEUE, reopened])
+    snapshot(fake, tmp_path, closed=closed, now=NOW + 60)
+    assert closed_reads(fake) == 2
+
+
+def test_the_closed_list_is_read_again_after_fifteen_minutes_whatever_happens(
+    tmp_path: Path,
+) -> None:
+    """A ticket opened and closed between two builds never left the open
+    list as read: the net catches it."""
+    fake, closed = github_world(recorded_world()), ClosedKept()
+    snapshot(fake, tmp_path, closed=closed)
+    snapshot(fake, tmp_path, closed=closed, now=NOW + CLOSED_KEPT_FOR - 1)
+    assert closed_reads(fake) == 1
+    snapshot(fake, tmp_path, closed=closed, now=NOW + CLOSED_KEPT_FOR)
+    assert closed_reads(fake) == 2
+
+
+def test_a_chantier_keeps_its_title_when_its_spec_closes(tmp_path: Path) -> None:
+    """#142: the queue merged the pull request, the spec closed, the worker
+    waits for its cleaning — its card keeps the title it had a build ago."""
+    fake, kept = github_world(recorded_world()), BuildCache()
+    first = snapshot(fake, tmp_path, kept=kept)
+    assert workers_of(first)[501]["title"] == "Spec — Console opérateur"
+    open_list(fake, [i for i in OPEN + WAITING_AND_QUEUE if i["number"] != 501])
+    second = snapshot(fake, tmp_path, kept=kept, now=NOW + 60)
+    assert workers_of(second)[501]["title"] == "Spec — Console opérateur"
+
+
+def test_a_chantier_never_seen_with_a_title_has_none(tmp_path: Path) -> None:
+    """The counter-proof: nothing kept, the title stays unknown."""
+    fake = github_world(recorded_world())
+    open_list(fake, [i for i in OPEN + WAITING_AND_QUEUE if i["number"] != 501])
+    data = snapshot(fake, tmp_path, kept=BuildCache())
+    assert workers_of(data)[501]["title"] is None
+
+
+def test_a_closed_list_unreadable_is_never_kept(tmp_path: Path) -> None:
+    fake, closed = github_world(recorded_world()), ClosedKept()
+    closed_list(fake, returncode=1)
+    assert snapshot(fake, tmp_path, closed=closed)["github"]["closed"] == "unknown"
+    closed_list(fake, stdout=json.dumps(CLOSED))
+    data = snapshot(fake, tmp_path, closed=closed, now=NOW + 60)
+    assert closed_reads(fake) == 2
+    assert data["github"]["closed"] == "ok"
 
 
 # --- the queue relauncher's next pass (#869) ----------------------------------
@@ -1287,3 +1669,116 @@ def test_each_open_pr_counts_its_reds_of_every_commit(tmp_path: Path) -> None:
     data = snapshot(github_world(recorded_world()), tmp_path)
     reds = {p["number"]: p["reds"] for p in data["control"]["pull_requests"]}
     assert reds == {815: 4, 814: 0, 816: 0, 817: 0}
+
+
+# --- the quick pass (spec tracerworks-dev#117, slice 5) ---------------------------
+
+
+def open_pulls(fake: FakeRunner, pulls: list[dict[str, Any]]) -> None:
+    fake.answer(
+        "gh", "pr", "list", "-R", REPO, "--state", "open", "--limit", "100",
+        "--json", PR_FIELDS, stdout=json.dumps(pulls),
+    )  # fmt: skip
+
+
+def quick(
+    fake: FakeRunner, tmp_path: Path, last: dict[str, Any], kept: BuildCache
+) -> tuple[dict[str, Any], bool]:
+    """The quick pass, `kept` shared with the full one, as in serve."""
+    settings = world_settings(tmp_path)
+    return quick_snapshot(fake, [settings], last, {settings.slug: kept}, NOW + 30)
+
+
+def test_the_quick_pass_reads_the_ci_again_and_keeps_the_rest(tmp_path: Path) -> None:
+    """A red on #816 reaches the snapshot in one quick pass: its pull
+    requests, CI and runners read again — never the issues, the closed
+    list nor Livré."""
+    fake, kept = github_world(recorded_world()), BuildCache()
+    full = snapshot(fake, tmp_path, memo=kept.memo)
+    red = check("COMPLETED", "FAILURE", "2026-09-26T07:10:00Z",
+                completed="2026-09-26T07:12:00Z")  # fmt: skip
+    open_pulls(fake, [*PULLS[:3], pr(816, "docs/runbook", [red], auto=False)])
+    fake.calls.clear()
+    fresh, wanted = quick(fake, tmp_path, full, kept)
+    by_number = {p["number"]: p for p in fresh["control"]["pull_requests"]}
+    assert by_number[816]["ci"] == "failure"
+    assert not wanted, "every pull request still open"
+    assert fresh["generated_at"] == full["generated_at"], "the full pass's start"
+    assert {k: v for k, v in fresh.items() if k != "control"} == {
+        k: v for k, v in full.items() if k != "control"
+    }
+    asked = [c.argv[:3] for c in fake.calls if c.argv[0] == "gh"]
+    assert ("gh", "issue", "list") not in asked
+    assert not [a for a in asked if a[:2] == ("gh", "pr") and a[2] != "list"]
+    assert len(asked) <= 8, asked
+
+
+def test_a_pull_request_gone_from_the_open_list_wants_the_full_pass(
+    tmp_path: Path,
+) -> None:
+    fake, kept = github_world(recorded_world()), BuildCache()
+    full = snapshot(fake, tmp_path, memo=kept.memo)
+    open_pulls(fake, [p for p in PULLS if p["number"] != 816])  # merged
+    fresh, wanted = quick(fake, tmp_path, full, kept)
+    assert wanted
+    assert 816 not in {p["number"] for p in fresh["control"]["pull_requests"]}
+
+
+def test_the_quick_pass_of_a_machine_reads_each_project_with_its_memo(
+    tmp_path: Path,
+) -> None:
+    fake = github_world(recorded_world())
+    settings = world_settings(tmp_path)
+    part = snapshot(fake, tmp_path)
+    machine = {
+        "generated_at": NOW,
+        "machine": {},
+        "projects": [{"slug": settings.slug, **part}],
+    }
+    caches: dict[str, BuildCache] = {}
+    fresh, wanted = quick_snapshot(fake, [settings], machine, caches, NOW + 30)
+    assert not wanted and set(caches) == {settings.slug}
+    assert caches[settings.slug].memo, "its finished runs kept for the next pass"
+    [shown] = fresh["projects"]
+    assert shown["slug"] == settings.slug and shown["control"]["pull_requests"]
+
+
+# ---- a chantier's CI mode (spec tracerworks-dev#147): hybrid, VPS or GitHub ----
+MODES = ("ci-hybrid", "ci-vps", "ci-github")
+
+
+@pytest.mark.parametrize(
+    ("labels", "carried", "expected"),
+    [
+        (["spec", "ci-vps"], MODES, {"label": "ci-vps", "source": "label"}),
+        (
+            ["ci-github", "ci-vps"],
+            MODES,
+            {"label": "ci-vps", "source": "label"},
+        ),  # the project's order
+        (["spec", "to-launch"], MODES, {"label": "ci-hybrid", "source": "default"}),
+        (["spec"], (), None),  # a project that carries no label: nothing said
+        (None, MODES, None),  # the spec not read: never guessed
+    ],
+)
+def test_a_chantier_s_ci_mode_is_its_spec_s_label_or_the_project_s_default(
+    labels: list[str] | None, carried: tuple[str, ...], expected: dict[str, str] | None
+) -> None:
+    assert ci_mode_of(labels, carried) == expected
+
+
+def test_the_snapshot_says_each_worker_s_ci_mode_and_the_project_s_modes(
+    tmp_path: Path,
+) -> None:
+    _worktree_logs(tmp_path / "projects", ROOT / "501")
+    data = snapshot(
+        github_world(recorded_world()), tmp_path, quotas={"carried_labels": MODES}
+    )
+    assert data["ci_modes"] == list(MODES)
+    assert workers_of(data)[501]["ci_mode"] == {
+        "label": "ci-hybrid",
+        "source": "default",
+    }
+    without = snapshot(github_world(recorded_world()), tmp_path)
+    assert without["ci_modes"] == []
+    assert workers_of(without)[501]["ci_mode"] is None

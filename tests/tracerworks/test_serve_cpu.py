@@ -34,6 +34,7 @@ class Counted:
         *,
         cwd: Path | None = None,
         stdin: bytes | None = None,
+        timeout: float | None = None,
     ) -> Result:
         self.asked[tuple(argv)] += 1
         return self.answer
@@ -75,7 +76,11 @@ def test_the_same_read_under_way_is_waited_for_not_asked_again() -> None:
     inner = Counted()
 
     def slow(
-        argv: Sequence[str], *, cwd: Path | None = None, stdin: bytes | None = None
+        argv: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        stdin: bytes | None = None,
+        timeout: float | None = None,
     ) -> Result:
         entered.set()
         release.wait(5)
@@ -114,6 +119,17 @@ def test_other_gh_reads_go_through_and_forget_nothing() -> None:
     run(["gh", "pr", "view", "7"])
     run(RUNS)
     assert inner.asked[tuple(listing)] == 2  # never kept: not a `gh api` read
+    assert inner.asked[tuple(RUNS)] == 1
+
+
+def test_a_conditional_read_is_never_kept_and_forgets_nothing() -> None:
+    """Spec tracerworks-dev#176: an answer kept would bring back an old ETag."""
+    inner = Counted()
+    run = read_once(inner, Clock(), 30)
+    conditional = ["gh", "api", "-i", "repos/o/r/issues", "-H", "If-None-Match: x"]
+    for argv in (RUNS, conditional, conditional, RUNS):
+        run(argv)
+    assert inner.asked[tuple(conditional)] == 2
     assert inner.asked[tuple(RUNS)] == 1
 
 

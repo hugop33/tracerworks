@@ -105,7 +105,8 @@ def test_its_second_resume_has_its_grace() -> None:
 def test_parked_on_what_it_was_resumed_for_keeps_the_resume(tmp_path: Path) -> None:
     """The 31/10 path as the spec tells it: resumed, at rest past the grace,
     parked on the same red — still unanswered. Parked on its second telling,
-    or on a red it saw live: no resume to answer, never told again."""
+    or on a red it saw live: no resume to answer, never told again — told
+    twice, the record keeps it (spec tracerworks-dev#91: resumes exhausted)."""
     env, _, _ = make_env(world(tmp_path), tmp_path)
     parking.park(env.settings, 520, SESSION, 720, 0)
     parking.mark_resumed(env.settings, 520, TOLD, RESUMED_AT)
@@ -115,8 +116,9 @@ def test_parked_on_what_it_was_resumed_for_keeps_the_resume(tmp_path: Path) -> N
     parking.mark_resumed(env.settings, 520, TOLD + AGAIN, RESUMED_AT + 1000)
     parking.park(env.settings, 520, SESSION, 720, RESUMED_AT + 2000, seen=TOLD)
     record = parking.parked(env.settings)[520]
-    assert (record.resumed_for, record.resumed_at) == (TOLD, None)
+    assert (record.resumed_for, record.resumed_at) == (TOLD + AGAIN, None)
     assert not parking.due_on_open(red(), record)
+    assert parking.resumes_exhausted(record, HEAD, None)
 
 
 def test_the_text_names_its_first_resume_and_its_uncommitted_files() -> None:

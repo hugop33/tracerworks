@@ -44,6 +44,7 @@ REPO = "owner/repo"
 NOW = datetime(2026, 9, 30, 18, 0, tzinfo=UTC).timestamp()
 RUNS = f"repos/{REPO}/actions/runs"
 RETRIED, DEPLOYED, FAILED, SKIPPED = 36681539096, 36723716152, 36746593024, 36749922844
+DEPLOYED_AT = int(datetime(2026, 9, 30, 13, 45, 7, tzinfo=UTC).timestamp())
 BRANCH_776 = "agent/776-retirer-l-export-en-double-du"
 BRANCH_826 = "agent/826-tracerworks-message-envoie-tout-de-suite-le"
 SPEC_830 = {
@@ -476,8 +477,12 @@ def test_an_unreadable_runs_listing_writes_nothing(settings: Settings) -> None:
 
 
 def test_merged_pull_requests_carry_their_chantier(settings: Settings) -> None:
-    _, recorder, _ = world(settings)
+    fake, recorder, _ = world(settings)
     assert recorder.sample(NOW)["pull_merged"] == 3
+    # the newest twenty each minute (spec tracerworks-dev#117), never a
+    # hundred: the backfill reads the older ones once
+    merged = [c.argv for c in fake.ran("gh", "pr", "list") if "merged" in c.argv]
+    assert merged[0][merged[0].index("--limit") + 1] == "20"
     assert rows(
         settings, "SELECT number, spec, branch FROM pull_merged ORDER BY 1"
     ) == [
@@ -508,6 +513,31 @@ def test_a_merged_pr_keeps_its_size_and_a_row_without_one_gets_it(
         (833, None, None, None, None),
         (834, 1, 5, 0, 0),
     ]
+
+
+def test_a_merged_pr_keeps_its_merge_commit_and_its_state_in_prod(
+    settings: Settings,
+) -> None:
+    """Spec tracerworks-dev#38: the merge commit GitHub gives, filled in for a
+    row recorded without one; then each is judged against the deployments (`prod.py`).
+    The one deployment ended before these merges: none can carry them."""
+    with closing(store.connect(settings.history_db)) as db:
+        store.insert(db, "pull_merged", [{"project": REPO, "number": 832,
+            "title": "old", "branch": "agent/830-worker-states", "spec": 830,
+            "created_at": None, "merged_at": DEPLOYED_AT + 3600,
+            "url": "u"}])  # fmt: skip
+    _, recorder, _ = world(settings)
+    report = recorder.sample(NOW)
+    assert report["prod"] == 3
+    assert rows(
+        settings,
+        "SELECT number, merge_commit, prod_at, prod_seen FROM pull_merged ORDER BY 1",
+    ) == [
+        (832, "5e1c2b7d9f0a3e4c6b8d0f1a2c3e4b5d6f7a8c9e", None, DEPLOYED_AT),
+        (833, None, None, DEPLOYED_AT),
+        (834, "a8f6e0c6a1d3c1b2f4e5d6c7b8a9f0e1d2c3b4a5", None, DEPLOYED_AT),
+    ]
+    assert recorder.sample(NOW + 60)["prod"] == 0, "no new deployment: judged once"
 
 
 # --- the operator ---------------------------------------------------------------------

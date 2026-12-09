@@ -7,8 +7,9 @@ by the Tendances and Qualité tabs and by `tracerworks db`.
 - One table per kind of reading. Times are whole seconds since the epoch, UTC.
 - What belongs to ONE project carries its `project` (the GitHub repository,
   `owner/name`); what the machine or the account share (the VPS, the Claude
-  quota, the Actions minutes) carries none. Nothing shows several projects yet:
-  the base is only ready for it.
+  quota, the Actions minutes) carries none. A machine of several projects
+  (spec tracerworks-dev#3) writes them all in one base; a second base is
+  merged into it by `merge`, its rows carrying their project already.
 - The schema is versioned in the file itself (`PRAGMA user_version`): opening
   it brings it to `SCHEMA_VERSION`, once, under a write lock — two processes
   opening a new base at the same time migrate it once.
@@ -20,9 +21,19 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 
 from tracerworks import texts
+
+#: The one project a base of before spec tracerworks-dev#3 knows, from the
+#: tables that name it; NULL when it knows none, or several.
+ONE_PROJECT = (
+    "SELECT CASE WHEN count(DISTINCT project) = 1 THEN max(project) END FROM ("
+    "SELECT project FROM ci_run UNION ALL SELECT project FROM pull_merged"
+    " UNION ALL SELECT project FROM spec UNION ALL SELECT project FROM entry"
+    " UNION ALL SELECT project FROM chantier_state)"
+)
 
 #: Each migration is a list of statements, applied in one transaction; the
 #: base's `user_version` is the number of migrations it has. Append only.
@@ -581,6 +592,178 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             cpu_rest REAL
         )""",
     ),
+    # 33 — one machine, several projects (spec tracerworks-dev#3): a backfill
+    # is a project's, and an OOM kill in a worker's scope its project's. The
+    # base's one project fills what was there (none known: '', the backfill
+    # runs again; a unit that is no worker's scope stays the machine's, NULL)
+    (
+        """CREATE TABLE backfill_33 (
+            project TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            done_at INTEGER NOT NULL,
+            rows INTEGER NOT NULL,
+            PRIMARY KEY (project, name)
+        )""",
+        "INSERT INTO backfill_33 (project, name, done_at, rows)"
+        f" SELECT coalesce(({ONE_PROJECT}), ''), name, done_at, rows FROM backfill",
+        "DROP TABLE backfill",
+        "ALTER TABLE backfill_33 RENAME TO backfill",
+        "ALTER TABLE oom_kill ADD COLUMN project TEXT",
+        f"UPDATE oom_kill SET project = ({ONE_PROJECT})"
+        " WHERE unit GLOB '*-[0-9]*-[0-9]*.scope'",
+    ),
+    # 34 — a worker's session that died in development (spec
+    # tracerworks-dev#24): one row per death, its resume once done, and its
+    # cause — the worker's scope an OOM kill hit; NULL: unknown
+    (
+        """CREATE TABLE session_death (
+            id INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            spec INTEGER NOT NULL,
+            died_at INTEGER NOT NULL,
+            resumed_at INTEGER,
+            cause TEXT,
+            UNIQUE (project, spec, died_at)
+        )""",
+    ),
+    # 35 — a merged pull request's own state in prod (spec
+    # tracerworks-dev#38, `prod.py`): its merge commit, the deployment that
+    # put it in prod (time, commit), the newest deployment a « not yet » was
+    # judged against. Those of before keep the first deployment that ended
+    # after their merge: their merge commit is not known
+    (
+        "ALTER TABLE pull_merged ADD COLUMN merge_commit TEXT",
+        "ALTER TABLE pull_merged ADD COLUMN prod_at INTEGER",
+        "ALTER TABLE pull_merged ADD COLUMN prod_sha TEXT",
+        "ALTER TABLE pull_merged ADD COLUMN prod_seen INTEGER",
+        "UPDATE pull_merged SET (prod_at, prod_sha) = (SELECT d.at, d.head_sha"
+        " FROM deployment d WHERE d.project = pull_merged.project"
+        " AND d.at >= pull_merged.merged_at ORDER BY d.at LIMIT 1)",
+    ),
+    # 36 — a deployment is a workflow's run, or the tool's installation
+    # (spec tracerworks-dev#38, `installs.py`): numbered, its kind; an
+    # installation has no run. SQLite changes no key in place: rebuilt
+    (
+        """CREATE TABLE deployment_36 (
+            id INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'workflow'
+                CHECK (kind IN ('workflow', 'install')),
+            run_id INTEGER,
+            head_sha TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            UNIQUE (project, run_id),
+            UNIQUE (project, kind, head_sha, at)
+        )""",
+        "INSERT INTO deployment_36 (project, run_id, head_sha, at, url)"
+        " SELECT project, run_id, head_sha, at, url FROM deployment ORDER BY at",
+        "DROP TABLE deployment",
+        "ALTER TABLE deployment_36 RENAME TO deployment",
+    ),
+    # 37 — the merge queue's lock (spec tracerworks-dev#59, tracerworks-dev#60): a pull
+    # request whose head contains a head of another open one, held out of
+    # the queue until that one merges — the head found, its update once the
+    # holder merged, the holder closed without merge, its release and why
+    (
+        """CREATE TABLE merge_queue_hold (
+            id INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            pull INTEGER NOT NULL,
+            held_for INTEGER NOT NULL,
+            head TEXT NOT NULL,
+            found_head TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            updated_from TEXT,
+            updated_at INTEGER,
+            closed_at INTEGER,
+            closed_head TEXT,
+            released_at INTEGER,
+            outcome TEXT CHECK (outcome IN ('updated', 'merged', 'conflict',
+                'update_lost', 'gone', 'reworked'))
+        )""",
+        "CREATE UNIQUE INDEX merge_queue_hold_open"
+        " ON merge_queue_hold (project, pull, held_for) WHERE released_at IS NULL",
+    ),
+    # 38 — a spec started on its parent's branch (spec tracerworks-dev#59,
+    # tracerworks-dev#62): its own branch, the parent spec, its open pull request, its
+    # branch and head at the launch
+    (
+        """CREATE TABLE chain (
+            id INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            spec INTEGER NOT NULL,
+            branch TEXT NOT NULL,
+            parent INTEGER NOT NULL,
+            pull INTEGER NOT NULL,
+            parent_branch TEXT NOT NULL,
+            head TEXT NOT NULL,
+            at INTEGER NOT NULL
+        )""",
+    ),
+    # 39 — a stay rechecked by the light lane (spec tracerworks-dev#69): the
+    # base its green full suite proved and that run's link; the pull requests
+    # that moved the base since, light (« 3,4 »). NULL: the full suite tests
+    (
+        "ALTER TABLE merge_queue ADD COLUMN proved_main TEXT",
+        "ALTER TABLE merge_queue ADD COLUMN proved_run TEXT",
+        "ALTER TABLE merge_queue ADD COLUMN light_by TEXT",
+    ),
+    # 40 — a chantier set aside while its remaining tickets wait for another
+    # chantier (spec tracerworks-dev#75): its ticket and that ticket's
+    # blocker; `for_spec` is the chantier whose merge it waits for. NULL: set
+    # aside for a red, or by hand
+    (
+        "ALTER TABLE set_aside ADD COLUMN ticket INTEGER",
+        "ALTER TABLE set_aside ADD COLUMN blocker INTEGER",
+    ),
+    # 41 — a conflict GitHub sees and git merges (spec tracerworks-dev#95):
+    # once per pull request and head, merged by tracerworks — its merge commit,
+    # the merge bases, the worktree advanced (NULL: none) and why not — or
+    # failed, git's error then today's path
+    (
+        """CREATE TABLE false_conflict (
+            id INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            pull INTEGER NOT NULL,
+            head TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            outcome TEXT NOT NULL CHECK (outcome IN ('merged', 'failed')),
+            merge TEXT,
+            bases INTEGER,
+            advanced INTEGER,
+            why TEXT,
+            UNIQUE (project, pull, head)
+        )""",
+    ),
+    # 42 — a setting changed in the Settings tab (spec tracerworks-dev#123,
+    # ticket #129): when, by whom (the Basic login, or « operator »), its
+    # project (NULL: the machine's), its key, its value in force before and
+    # after (JSON), and whether it went back to its default
+    (
+        """CREATE TABLE setting_change (
+            id INTEGER PRIMARY KEY,
+            at INTEGER NOT NULL,
+            who TEXT NOT NULL,
+            project TEXT,
+            key TEXT NOT NULL,
+            before TEXT,
+            after TEXT,
+            to_default INTEGER NOT NULL CHECK (to_default IN (0, 1))
+        )""",
+        "CREATE INDEX setting_change_key ON setting_change (project, key, at)",
+    ),
+    # 43 — a lowered sessions limit applies itself (spec tracerworks-dev#154):
+    # why a chantier was set aside when neither a red nor a merge is the
+    # reason (NULL: by hand), and since when the machine has more chantiers
+    # in dev than sessions — one row, noted once, as a red's wait
+    (
+        "ALTER TABLE set_aside ADD COLUMN why TEXT",
+        """CREATE TABLE sessions_over (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            since INTEGER NOT NULL
+        )""",
+    ),
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 #: The size of a merged pull request (migration 5, #860): NULL when unknown.
@@ -662,3 +845,87 @@ def tables(db: sqlite3.Connection) -> list[str]:
             "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
         )
     ]
+
+
+def merge(source: Path, into: sqlite3.Connection) -> dict[str, int]:
+    """A second base's rows into this one (spec tracerworks-dev#3): two
+    instances of before become one machine's base. Each project's row once —
+    merged twice, nothing doubles: a row whose keys are already here stays
+    as it was; a table numbered by `id` gets its rows new numbers, those
+    already here (every other column alike) left out. Its rows carry their
+    project already. The machine's own readings (a table without `project`,
+    a row without one) are left: this base read the same machine. The
+    source is read from a copy brought to the schema, never written; the
+    rows new, by table."""
+    if source.resolve() == Path(_main_file(into)).resolve():
+        raise StoreError(texts.BASE_MERGE_ITSELF.format(path=source))
+    try:
+        reading = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        raise StoreError(
+            texts.BASE_MERGE_UNREADABLE.format(path=source, error=exc)
+        ) from exc
+    copy = Path(_main_file(into)).with_name(f".merge-{os.getpid()}.sqlite3")
+    copy.unlink(missing_ok=True)
+    try:
+        with closing(reading), closing(sqlite3.connect(copy)) as written:
+            try:
+                reading.backup(written)
+            except sqlite3.Error as exc:
+                raise StoreError(
+                    texts.BASE_MERGE_UNREADABLE.format(path=source, error=exc)
+                ) from exc
+            migrate(written)
+        return _merged(copy, into)
+    finally:
+        copy.unlink(missing_ok=True)
+
+
+def _main_file(db: sqlite3.Connection) -> str:
+    return str(db.execute("PRAGMA database_list").fetchone()[2])
+
+
+def _merged(copy: Path, into: sqlite3.Connection) -> dict[str, int]:
+    into.execute("ATTACH DATABASE ? AS merged", (str(copy),))
+    added: dict[str, int] = {}
+    try:
+        into.execute("BEGIN IMMEDIATE")
+        try:
+            # a job before its run, as the tables come: checked at the commit
+            into.execute("PRAGMA defer_foreign_keys = ON")
+            names = [
+                str(name)
+                for (name,) in into.execute(
+                    "SELECT name FROM main.sqlite_master WHERE type = 'table'"
+                    " AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+                )
+            ]
+            for name in names:
+                rows = into.execute(f"PRAGMA main.table_info({name})").fetchall()
+                columns = [str(row[1]) for row in rows]
+                if "project" not in columns:
+                    continue  # the machine's readings: this base has its own
+                mine = " WHERE project IS NOT NULL AND project != ''"
+                numbered = [str(row[1]) for row in rows if row[5]] == ["id"]
+                kept = [c for c in columns if not (numbered and c == "id")]
+                listed = ", ".join(kept)
+                before = into.total_changes
+                if numbered:
+                    into.execute(
+                        f"INSERT INTO main.{name} ({listed}) SELECT {listed}"
+                        f" FROM merged.{name}{mine}"
+                        f" EXCEPT SELECT {listed} FROM main.{name}"
+                    )
+                else:
+                    into.execute(
+                        f"INSERT OR IGNORE INTO main.{name} ({listed})"
+                        f" SELECT {listed} FROM merged.{name}{mine}"
+                    )
+                added[name] = into.total_changes - before
+            into.execute("COMMIT")
+        except BaseException:
+            into.execute("ROLLBACK")
+            raise
+    finally:
+        into.execute("DETACH DATABASE merged")
+    return added

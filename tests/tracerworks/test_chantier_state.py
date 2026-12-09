@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from tests.tracerworks.fakes import ROOT, fixture, recorded_settings, recorded_world
+from tests.tracerworks.queue_world import hold, left
 from tests.tracerworks.test_snapshot import github_world, snapshot, workers_of
 from tests.tracerworks.test_status import NOW, env_for
 from tests.tracerworks.test_usage import _worktree_logs
@@ -25,7 +26,7 @@ from tracerworks import chantier_state, parking, store
 from tracerworks.chantier_state import ALLOWED, Facts, Phase, State, allowed, derive
 from tracerworks.cli import EXIT_OK, Env, recorded_states, run
 from tracerworks.hook_state import HookEvent
-from tracerworks.observe import WorkerState, read_worker
+from tracerworks.observe import Worker, WorkerState, read_worker
 from tracerworks.runtime.tmux import Window
 
 P = Phase
@@ -158,6 +159,15 @@ LIMIT = "limit reached: rate_limit"
         ),
         (Facts(worker=W.STOPPED, set_aside_for=520), "parked (set aside for #520)"),
         (Facts(worker=W.STOPPED, set_aside_for=0), "parked (set aside by hand)"),
+        # spec tracerworks-dev#75: set aside until another chantier merges
+        (
+            Facts(
+                worker=W.STOPPED,
+                set_aside_for=2857,
+                set_aside_waits="#2861 waits for #2858 (#2857)",
+            ),
+            "parked (set aside for #2857: #2861 waits for #2858 (#2857) to merge)",
+        ),
         (Facts(worker=W.STOPPED), "parked (stopped)"),
         (Facts(worker=W.DEAD), "blocked (its provider is gone from its window)"),
         (
@@ -435,9 +445,112 @@ def test_a_text_left_in_a_field_is_said_and_leaves_a_running_ci_s_phase() -> Non
     assert "text waiting in its field" in str(derive(ci).reason)
 
 
+@pytest.mark.parametrize(
+    ("facts", "words", "cause"),
+    [
+        (
+            Facts(parked_pull=815, pull=815, held_for=812),
+            "parked (waits for #812 to merge)",
+            "parked: held by the lock",
+        ),
+        # its light lane running: never « light check » — it waits for #812
+        (
+            Facts(parked_pull=815, pull=815, held_for=812, ci_underway=True),
+            "parked (waits for #812 to merge)",
+            "parked: held by the lock",
+        ),
+        # a red or a conflict is its worker's: its deadline and its resume
+        (
+            Facts(parked_pull=815, pull=815, held_for=812, ci_red=True),
+            "parked (PR #815 red, not resumed yet)",
+            "parked: red",
+        ),
+        (
+            Facts(parked_pull=815, pull=815, held_for=812, conflicting=True),
+            "parked (PR #815 in conflict, not resumed yet)",
+            "parked: conflict",
+        ),
+        # at rest in its window: its own words, as any pull request's
+        (
+            Facts(worker=WorkerState.WAITING, pull=815, held_for=812),
+            "in development (at rest)",
+            "worker: at rest",
+        ),
+    ],
+)
+def test_a_parked_chantier_held_by_the_lock_waits_for_the_merge_of_its_holder(
+    facts: Facts, words: str, cause: str
+) -> None:
+    """Spec tracerworks-dev#59: its pull request contains #812's work — held
+    out of the merge queue until #812 merges, its session given back."""
+    state = derive(facts)
+    assert (state.describe(), state.cause) == (words, cause)
+
+
+def test_status_says_a_parked_chantier_held_by_the_lock(tmp_path: Path) -> None:
+    """`status` reads the holds in the base, no GitHub call."""
+    settings = recorded_settings(tmp_path)
+    parking.park(settings, 520, None, 815, 0)
+    hold(settings, 815, 812)
+    env, out, _ = env_for(recorded_world(), tmp_path)
+    assert run(env, ["status", "--json"]) == EXIT_OK
+    [w] = [w for w in json.loads(out.getvalue())["workers"] if w["spec"] == 520]
+    assert w["phase_text"] == "parked (waits for #812 to merge)"
+
+
 def test_a_pull_request_back_at_the_head_of_the_queue_is_in_the_merge_queue() -> None:
     """#2078: its worker parked on a red judged unrelated, the pull request
     waits at the head of the queue — its card says Merge queue, not « parked:
     red » nor LIGHT CHECK."""
     state = derive(Facts(parked_pull=720, pull=720, ci_red=True, queue_state="waiting"))
     assert state.phase is Phase.MERGE_QUEUE
+
+
+# --- delivered at once (spec tracerworks-dev#81) -------------------------------- #
+
+
+def test_a_pull_request_the_queue_merged_is_done_before_github_says_it() -> None:
+    """01/12, #2867: merged by the queue, still listed open by GitHub for a
+    pass — its parked chantier read « parked during its CI » (LIGHT CHECK)
+    for a minute. The queue's exit « merged » is its merge."""
+    from tracerworks.merge_queue import Stay, View
+
+    out = Stay(1, 815, 0, "out", outcome="merged")
+    queue = View(testing=None, waiting=[], last_out=out, merged=frozenset({815}))
+    moving = chantier_state.queue_states(queue)
+    worker = Worker(520, WorkerState.STOPPED, None, None, None, None, None)
+    parked = {520: parking.Parked(520, None, 815, 0, None)}
+    facts = chantier_state.worker_facts(worker, parked, None, moving, 815)
+    state = derive(facts)
+    assert state.phase is Phase.DONE, state
+    assert state.describe() == "done (PR #815 merged)"
+    # the counter-proof: no exit merged, the path of before
+    before = chantier_state.worker_facts(worker, parked, None, {}, 815)
+    assert derive(before).phase is Phase.LIGHT_CHECK
+
+
+@pytest.mark.parametrize("outcome", ["sent_back", "gone"])
+def test_a_pull_request_out_of_the_queue_otherwise_is_not_done(
+    tmp_path: Path, outcome: str
+) -> None:
+    """Read in the base: only an exit « merged » is a merge."""
+    from tracerworks.merge_queue import view
+
+    settings = recorded_settings(tmp_path)
+    left(settings, 815, outcome)
+    assert chantier_state.queue_states(view(settings)) == {}
+    left(settings, 815)
+    assert chantier_state.queue_states(view(settings)) == {815: "merged"}
+
+
+def test_status_says_a_chantier_whose_pull_request_the_queue_merged_is_done(
+    tmp_path: Path,
+) -> None:
+    """`status` reads the queue's exits in the base, no GitHub call."""
+    settings = recorded_settings(tmp_path)
+    parking.park(settings, 520, None, 815, 0)
+    left(settings, 815)
+    env, out, _ = env_for(recorded_world(), tmp_path)
+    assert run(env, ["status", "--json"]) == EXIT_OK
+    [w] = [w for w in json.loads(out.getvalue())["workers"] if w["spec"] == 520]
+    assert (w["phase"], w["phase_text"]) == ("done", "done (PR #815 merged)")

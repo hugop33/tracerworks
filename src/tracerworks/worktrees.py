@@ -1,6 +1,8 @@
 """Creating the conventional worktree and branch of a chantier — never deleting one.
 
     new chantier      a branch <prefix><n>-<slug> from the remote base branch, untracked
+                      — or from its parent's remote branch, a chained spec
+                      (spec tracerworks-dev#59)
     branch on remote  checked out, tracking the remote (a resumed chantier)
     worktree exists   reused as is: that is how a stopped chantier resumes
     branch merged     never resumed: a new branch <prefix><n>-<slug>-r<k> from the
@@ -68,7 +70,10 @@ def prepare(
     spec: int,
     slug: str,
     existing: Worktree | None,
+    base: str | None = None,
 ) -> Prepared:
+    """`base`: what a new branch starts from — a chained spec's parent's
+    remote branch; None: the base branch. A branch that exists is resumed."""
     repo, remote_name = str(settings.repo_dir), settings.remote
     conventions = settings.conventions
     if existing is not None:
@@ -147,7 +152,7 @@ def prepare(
                 "-b",
                 branch,
                 str(path),
-                settings.base_ref,
+                base or settings.base_ref,
             ]
         ),
         "git worktree add",

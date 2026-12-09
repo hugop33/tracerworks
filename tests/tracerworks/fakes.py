@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -19,7 +20,9 @@ from pathlib import Path
 
 import tracerworks
 from tracerworks.level import DEFAULT, Choice, Level
-from tracerworks.process import Result
+from tracerworks.machine import Machine
+from tracerworks.machine import load as load_machine
+from tracerworks.process import Result, timed_out
 from tracerworks.runtime.tmux import WINDOW_FORMAT
 from tracerworks.settings import Settings, parse
 
@@ -35,12 +38,16 @@ class Call:
     argv: tuple[str, ...]
     cwd: Path | None
     stdin: bytes | None
+    timeout: float | None = None
 
 
 @dataclass
 class FakeRunner:
     rules: list[tuple[tuple[str, ...], bool, Answer]] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
+    #: commands that never answer (#44), as `rules` match them
+    stuck: list[tuple[tuple[str, ...], bool]] = field(default_factory=list)
+    _unstuck: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self) -> None:
         # The world's default (#1529): the launch label was put by the
@@ -62,6 +69,9 @@ class FakeRunner:
         # A spec's labels, read at each start for its level (#2251): none,
         # unless a test answers its own.
         self.on("gh", "issue", "view", prefix=True)(self._no_labels)
+        # A launch makes sure of its session (spec tracerworks-dev#9): there,
+        # unless a test says.
+        self.answer("tmux", "has-session", prefix=True)
         # A worker at rest has its field read with its colours (#2003): a pane
         # recorded without any reads the same with `-e`, unless a test says.
         self.on("tmux", "capture-pane", "-p", "-e", prefix=True)(
@@ -81,6 +91,16 @@ class FakeRunner:
 
         return register
 
+    def hang(self, *argv: str, prefix: bool = False) -> None:
+        """A command that never answers (tracerworks-dev#44): given a deadline, the real
+        runner's answer past it, at once; without one, it blocks until the
+        test ends it (`unstick`)."""
+        self.stuck.insert(0, (tuple(argv), prefix))
+
+    def unstick(self) -> None:
+        """The blocked commands fail: the test is over, its threads end."""
+        self._unstuck.set()
+
     def answer(
         self, *argv: str, stdout: str = "", returncode: int = 0, prefix: bool = False
     ) -> None:
@@ -94,16 +114,27 @@ class FakeRunner:
         *,
         cwd: Path | None = None,
         stdin: bytes | None = None,
+        timeout: float | None = None,
     ) -> Result:
         call = tuple(argv)
-        self.calls.append(Call(call, cwd, stdin))
+        self.calls.append(Call(call, cwd, stdin, timeout))
+        for pattern, prefix in self.stuck:
+            if _matches(call, pattern, prefix):
+                if timeout is None:
+                    self._unstuck.wait()
+                    raise AssertionError(f"blocked without a deadline: {call}")
+                return timed_out(call, timeout)
         for pattern, prefix, answer in self.rules:
-            if call == pattern or (prefix and call[: len(pattern)] == pattern):
+            if _matches(call, pattern, prefix):
                 return answer(call, stdin) if callable(answer) else answer
         raise AssertionError(f"unexpected command: {call}")
 
     def ran(self, *argv: str) -> list[Call]:
         return [c for c in self.calls if c.argv[: len(argv)] == tuple(argv)]
+
+
+def _matches(call: tuple[str, ...], pattern: tuple[str, ...], prefix: bool) -> bool:
+    return call == pattern or (prefix and call[: len(pattern)] == pattern)
 
 
 # gh ≥ 2.101 (the VPS's, 28/10): a response with terminal escape sequences is
@@ -112,6 +143,48 @@ GH_REFUSES_ESCAPES = (
     "the response contains terminal escape sequences; pass"
     " --allow-escape-sequences to output it anyway"
 )
+
+
+#: The test project's main clone (`repo_dir`).
+CLONE = "/home/dev/dev/widgets"
+#: What git merges in the fake world (spec tracerworks-dev#95).
+GIT_BASE, GIT_TREE, GIT_MERGE = "b" * 40, "e" * 40, "f" * 40
+
+
+def git_judges(
+    fake: FakeRunner,
+    head: str,
+    *,
+    conflict: bool = True,
+    worktree: Path | None = None,
+    repo: str = CLONE,
+) -> None:
+    """tracerworks's main clone asked about a `CONFLICTING` of GitHub (spec
+    tracerworks-dev#95): the branch at `head`, a real conflict for git —
+    the world of before, its worker resumed or woken — or, `conflict`
+    False, a clean merge (`GIT_TREE`), committed (`GIT_MERGE`) and pushed;
+    `worktree`, clean on `head`, brought to it."""
+    clone = ("git", "-C", repo)
+    base = "refs/remotes/origin/main"
+    fake.answer(*clone, "fetch", "--quiet", "origin", f"+refs/heads/main:{base}",
+                prefix=True)  # fmt: skip
+    fake.answer(*clone, "rev-parse", base, prefix=True,
+                stdout=f"{GIT_BASE}\n{head}\n")  # fmt: skip
+    fake.answer(*clone, "merge-base", "--is-ancestor", prefix=True, returncode=1)
+    if conflict:
+        fake.answer(*clone, "merge-tree", prefix=True, returncode=1,
+                    stdout=f"{GIT_TREE}\nsrc/app.py\n")  # fmt: skip
+        return
+    fake.answer(*clone, "merge-tree", prefix=True, stdout=f"{GIT_TREE}\n")
+    fake.answer(*clone, "merge-base", "--all", prefix=True,
+                stdout=f"{'1' * 40}\n{'2' * 40}\n")  # fmt: skip
+    fake.answer(*clone, "commit-tree", prefix=True, stdout=f"{GIT_MERGE}\n")
+    fake.answer(*clone, "push", "--quiet", "origin", prefix=True)
+    if worktree is not None:
+        there = ("git", "-C", str(worktree))
+        fake.answer(*there, "rev-parse", "HEAD", stdout=f"{head}\n")
+        fake.answer(*there, "status", "--porcelain")
+        fake.answer(*there, "merge", "--ff-only", "--quiet", GIT_MERGE)
 
 
 def answer_job_log(
@@ -207,6 +280,38 @@ def recorded_settings(tmp_path: Path) -> Settings:
         systemd_dir=tmp_path / "systemd",
         history_db=tmp_path / "history" / "factory.sqlite3",
         backup_dir=tmp_path / "history" / "backups",
+    )
+
+
+#: The test machine (spec tracerworks-dev#3): `owner/repo` and `other/repo`.
+MACHINE_FILE = FIXTURES / "machine" / "machine.toml"
+
+
+def recorded_machine(tmp_path: Path) -> Machine:
+    """The test machine, every path it writes moved under tmp_path: the
+    machine's once for both projects, each project's cache its own."""
+    machine = load_machine(str(MACHINE_FILE), {})
+    return replace(
+        machine,
+        projects=tuple(
+            replace(
+                project,
+                state_file=tmp_path / "state.yaml",
+                cache_dir=tmp_path / project.slug / "cache",
+                install_dir=tmp_path / "install",
+                bin_dir=tmp_path / "bin",
+                meminfo=FIXTURES / "meminfo.txt",
+                proc=tmp_path / "proc",
+                systemd_dir=tmp_path / "systemd",
+                history_db=tmp_path / "history" / "factory.sqlite3",
+                backup_dir=tmp_path / "history" / "backups",
+                conventions=replace(
+                    project.conventions,
+                    worktree_root=tmp_path / project.slug / "wt",
+                ),
+            )
+            for project in machine.projects
+        ),
     )
 
 

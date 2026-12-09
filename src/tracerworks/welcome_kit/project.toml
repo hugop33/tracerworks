@@ -1,0 +1,99 @@
+# The project file of {{repo}}, written by `tracerworks project add`: the public
+# example's defaults, its names drawn from its slug « {{slug}} » so that none
+# meets another project's. What the machine says once for all its projects
+# (its paths, workshop, alerts, quotas, history, the workers' slice, operator,
+# token and limit) is in the machine file, never here.
+#
+# Yours to change, then reviewed in a pull request like the code: the model,
+# the effort, the primer's rules, the runner, the deny rules.
+
+[github]
+repo = "{{repo}}"
+ready_label = "ready-for-agent"
+launch_label = "to-launch"
+priority_label = "priority"
+star_label = "starred"
+progress_label = "in-progress"
+human_label = "needs-human"
+parent_keywords = ["Parent"]
+blocker_keywords = ["Blocked by", "Depends on"]
+# Its CI on GitHub's machines: no self-hosted runner to name.
+runner = ""
+# What a deployment is: the successful runs of this workflow. Without it, the
+# project has no prod (the dashboard says nothing of it).
+deploy_workflow = "deploy.yml"
+# Who is trusted: the machine's projects' own.
+operator_login = {{operator_login}}
+worker_logins = {{worker_logins}}
+
+[natures]
+spec = "spec"
+ticket = "ticket"
+bug = "bug"
+task = "task"
+idea = "idea"
+
+[git]
+repo_dir = {{repo_dir}}
+remote = "origin"
+base_branch = {{base_branch}}
+
+[workers]
+tmux_session = "{{slug}}"
+# Its own bound on chantiers in flight, under the machine's.
+in_flight = 1
+window_prefix = "worker-"
+scope_prefix = "{{slug}}-"
+worktree_root = "~/.agent-worktrees-{{slug}}"
+branch_prefix = "agent/"
+test_commands = ["pytest", "node --test", "vitest", "playwright"]
+scratch_dir = ".tmp"
+guard_probe_tool = "mcp__claude_ai_tracerworks_probe"
+model = "opus"
+effort = "high"
+models = ["opus", "sonnet"]
+model_label_prefix = "model-"
+effort_label_prefix = "effort-"
+# The public example's, then every other rule the machine's projects deny:
+# their secrets are the machine's.
+disallowed_tools = [
+    "Read(~/.config/gh/**)",
+    "Read(~/.config/tracerworks/**)",
+    "Bash(gh secret*)",
+    "Bash(gh variable*)",
+    "Bash(gh auth*)",
+    "Bash(gh workflow run*)",
+    "Bash(gh run rerun*)",
+    "Bash(tracerworks*)",
+{{denied_too}}]
+primer_rules = [
+    "work on the first unblocked ticket of the spec, then the next one",
+    "test first; locally, run the fast proofs only, the CI runs the rest",
+    "put the in-progress label on a ticket when you start it, remove it when you close it",
+    "one commit per ticket, pushed (git push -u origin {branch}); close the ticket with its proof",
+    "before a heavy test, check the free memory: under 1.5 GB, end your turn with a line containing {memory_marker}",
+    "no pull request before the spec's last ticket; then open it ready, one Closes keyword per ticket, never auto-merge",
+    "decide what can be undone yourself and say it in the pull request; ask (needs-human) only for what cannot: money, real data, production, secrets, security",
+]
+
+[install]
+config_in_repo = "tracerworks.toml"
+
+[paths]
+cache_dir = "~/.cache/tracerworks/{{slug}}"
+
+[history]
+# The workflow of the repository that runs on its pull requests.
+ci_workflow = {{ci_workflow}}
+
+[merge_queue]
+testing_label = "merge-queue-testing"
+status_context = "merge-queue"
+nothing_check = "checks ("
+night_event = "workflow_dispatch"
+off_label = "skip-queue"
+
+[waits]
+human_minutes = 30
+parked_red_minutes = 120
+memory_resume_mb = 2048

@@ -27,6 +27,8 @@ resumes it once more, before any new chantier, its uncommitted files named
 (`AGAIN`). Then no more: the parked-red alert is the operator's.
 
 A green CI resumes nothing: the merge and `clean` finish the chantier as before.
+Nor does a conflict git merges (spec tracerworks-dev#95): tracerworks merges
+the base itself, and brings the worktree to it (`false_conflicts`).
 
 A RED THE WORKER JUDGED UNRELATED IS RERUN ONCE (#1280, 12/10: PRs #1252 and
 #1268 stayed red, their auto-merge waiting, until a rerun by hand). The worker
@@ -121,7 +123,9 @@ def park(
     went back to rest on is not a reason to wake it (no park → resume churn).
     A `seen` other than what it was resumed for forgets the resume's time:
     a red seen live, or seen again after its second telling (`AGAIN`), is
-    not « resumed for and unanswered » (#2175)."""
+    not « resumed for and unanswered » (#2175). Seen again after its second
+    telling, the record keeps it told twice (spec tracerworks-dev#91):
+    nobody will resume it (`resumes_exhausted`)."""
     with closing(store.connect(settings.history_db)) as db:
         db.execute(
             "INSERT INTO parked"
@@ -133,8 +137,10 @@ def park(
             " resumed_at = CASE WHEN excluded.resumed_for IS NOT NULL"
             " AND excluded.resumed_for IS NOT parked.resumed_for"
             " THEN NULL ELSE parked.resumed_at END,"
-            " resumed_for = coalesce(excluded.resumed_for, parked.resumed_for)",
-            (settings.github_repo, spec, session, pull, int(now), seen),
+            " resumed_for = CASE WHEN excluded.resumed_for || ? = parked.resumed_for"
+            " THEN parked.resumed_for"
+            " ELSE coalesce(excluded.resumed_for, parked.resumed_for) END",
+            (settings.github_repo, spec, session, pull, int(now), seen, AGAIN),
         )
 
 
@@ -352,15 +358,36 @@ def unanswered(pull: PullState, record: Parked, now: float | None = None) -> boo
     """Resumed once for the red `pull` still shows, and neither pushed (the
     same head: the same `told`) nor commented on the pull request since
     (#2175) — its second telling is due; after it, never again. A conflict
-    has its own rule (`due_on_open`)."""
+    has its own rule (`due_on_open`). Never within its grace
+    (`RESUME_GRACE_S`, spec tracerworks-dev#91: 01/12, #2876 « left
+    unanswered » 14 min after its resume, its worker on it); `now` None
+    does not wait."""
     return (
         pull.state == "OPEN"
         and bool(pull.checks.failed)
         and not pull.conflicting
         and record.resumed_at is not None
+        and (now is None or now - record.resumed_at >= RESUME_GRACE_S)
         and record.resumed_for == told_of(pull, record, now)
         and (pull.commented_at is None or pull.commented_at < record.resumed_at)
     )
+
+
+def resumes_exhausted(record: Parked, head: str | None, now: float | None) -> bool:
+    """Told twice already for what the red of `head` would tell now (#2175:
+    never a third) — no push since, no rerun come back red since (its
+    `told_of`, news once) — read without GitHub's checks (spec
+    tracerworks-dev#91): tracerworks will not resume it, someone must
+    (`tracerworks start`). A conflict has its own rule."""
+    if not head:
+        return False
+    rerun = (
+        record.rerun_for == head
+        and record.rerun_at is not None
+        and (now is None or now - record.rerun_at >= RERUN_SETTLE_S)
+    )
+    told = f"{head}:red" + (AFTER_RERUN if rerun else "")
+    return record.resumed_for == told + AGAIN
 
 
 def marks(comment: str, head: str) -> bool:
@@ -401,6 +428,26 @@ def after_rerun(pull: PullState, record: Parked, now: float | None) -> bool:
         now is None or now - record.rerun_at >= RERUN_SETTLE_S
     )
     return _red_and_over(pull) and record.rerun_for == pull.head_sha and settled
+
+
+def fresh_mark(pull: PullState, record: Parked | None, now: float | None) -> bool:
+    """Its « red unrelated » mark on the head, and tracerworks's rerun of that
+    head not come back red yet (spec tracerworks-dev#91): the worker only
+    waits for the rerun. Worn — red again after it (`after_rerun`), or its
+    worker resumed for it since — the worker is resumed to fix, and the
+    mark, still on the same head, says nothing more (01/12: #2876 parked
+    twice in the middle of its work)."""
+    return pull.marked and not (
+        record is not None
+        and (after_rerun(pull, record, now) or _resumed_after_rerun(pull, record))
+    )
+
+
+def _resumed_after_rerun(pull: PullState, record: Parked) -> bool:
+    """Resumed for its head's red after the rerun: the mark stays worn even
+    when a check runs again on that head (the worker's own proof)."""
+    told = record.resumed_for or ""
+    return told.startswith(f"{pull.head_sha}:red{AFTER_RERUN}")
 
 
 def told_of(pull: PullState, record: Parked | None, now: float | None) -> str:

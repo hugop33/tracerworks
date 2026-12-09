@@ -432,8 +432,16 @@ def test_without_a_worker_a_test_s_red_is_read_once_never_re_run(
         {"draft": True},
         {"mergeable": "CONFLICTING"},
         {"labels": frozenset({"merge-queue-testing"})},  # the queue's own rule
+        {"queue_testing": True},  # rechecked by the light lane (#69), label off
     ],
-    ids=["worker-in-its-window", "untrusted", "draft", "conflict", "queue-test"],
+    ids=[
+        "worker-in-its-window",
+        "untrusted",
+        "draft",
+        "conflict",
+        "queue-test",
+        "light-recheck",
+    ],
 )
 def test_outside_the_rule_nothing_is_re_run(
     db: sqlite3.Connection, settings: Settings, over: dict[str, object]

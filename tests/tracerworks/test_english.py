@@ -35,6 +35,9 @@ FRENCH = re.compile(
 FRENCH_KEPT = [
     # the workers' instructions stay French (spec #847: `primer_rules`, the primer)
     ("primer.py", ""),
+    # the resume of a worker whose session died (spec tracerworks-dev#24):
+    # its only words are to the worker; the operator's are in texts.py
+    ("session_death.py", ""),
     ("runtime/tmux_worktree.py", "Lis le fichier"),
     ("runtime/tmux_worktree.py", "c'est la consigne de ton"),
     ("runtime/tmux_worktree.py", "chantier. Exécute-la."),
@@ -96,6 +99,19 @@ FRENCH_KEPT = [
     ("conflicts.py", " lance aucune CI, et aucun worker"),
     ("conflicts.py", "**Le geste** : fusionner"),
     ("conflicts.py", " L'alerte se ferme quand"),
+    # a conflict git merges, merged by tracerworks (spec tracerworks-dev#95):
+    # the comment on the pull request, and the note of a resume
+    ("false_conflicts.py", "**`{base}` fusionnée par tracerworks"),
+    ("false_conflicts.py", " la tête `{head}` en conflit, git la fusionne"),
+    ("false_conflicts.py", " l'historique croisé d'une branche chaînée)"),
+    ("false_conflicts.py", " est poussé, sans changement de code"),
+    ("false_conflicts.py", "tracerworks a fusionné {base} dans ta branche"),
+    ("false_conflicts.py", " conflit pour git) pendant ta pause"),
+    ("false_conflicts.py", " ({why}) : intègre ce commit"),
+    ("false_conflicts.py", "git ne le lisait pas"),
+    ("false_conflicts.py", "un commit non poussé, ou une autre tête"),
+    ("false_conflicts.py", "des fichiers non commités"),
+    ("false_conflicts.py", "l'avance rapide refusée"),
     # the run of a worker's head in conflict, cancelled (#2013): the comment
     ("conflict_runs.py", "**Run de la tête `{head}` annulé"),
     ("conflict_runs.py", " conflit avec `{base}`, cette tête"),
@@ -171,7 +187,12 @@ FRENCH_KEPT = [
     ("merge_queue.py", " `{base}` du moment, tient lieu de relance"),
     ("merge_queue.py", " commit va au worker."),
     ("merge_queue.py", "tracerworks : voie légère reprise du commit"),
-    ("merge_queue.py", "Le commit `{head}` ne change pas le code"),
+    ("merge_queue.py", "Le commit `{head}` {says} : elle entre"),
+    # the two rules it names (#1844; spec tracerworks-dev#81 for the tree)
+    ("merge_queue.py", "même diff de code"),
+    ("merge_queue.py", "ne change pas le code de cette PR"),
+    ("merge_queue.py", "même arbre de fichiers"),
+    ("merge_queue.py", "a, fichier pour fichier, l'arbre du commit `{sha}`"),
     ("merge_queue.py", " dans la file sans attendre sa propre voie"),
     ("merge_queue.py", " file tourne sur sa tête, à jour avec"),
     # its comment on a pull request waiting whose run it cancelled (#2109)
@@ -179,6 +200,36 @@ FRENCH_KEPT = [
     ("merge_queue.py", " La PR attend son tour dans la file"),
     ("merge_queue.py", " `{base}` du moment : ce run tenait"),
     ("merge_queue.py", " pas un rouge : la PR garde sa place"),
+    # its comment on a pull request rechecked by the light lane (spec
+    # tracerworks-dev#69)
+    ("merge_queue.py", "tracerworks : PR re-vérifiée par la voie légère"),
+    ("merge_queue.py", " légères ({pulls}).\\n\\nSa suite complète"),
+    ("merge_queue.py", " Depuis, `{base}` n'a reçu que des PR"),
+    ("merge_queue.py", " lourds (`heavy_checks`) : la file a retiré"),
+    ("merge_queue.py", " branche à jour avec `{sha}`. La voie légère"),
+    ("merge_queue.py", " combinaison ; verte, la file fusionne"),
+    # its comment on the spec of a pull request its lock holds for one
+    # closed without merge (spec tracerworks-dev#59)
+    ("queue_lock.py", "tracerworks : la PR #{pull} de ce chantier"),
+    ("queue_lock.py", " #{holder}, fermée sans être fusionnée"),
+    ("queue_lock.py", " garde dehors : la fusionner ferait entrer"),
+    ("queue_lock.py", " elle. À décider : rouvrir #{holder}"),
+    ("queue_lock.py", " retravailler #{pull} sans ses commits"),
+    ("queue_lock.py", " la libère), la fermer, ou la sortir"),
+    ("queue_lock.py", " à la main. `{label}` est posé"),
+    # the worker resumed once its lock released (tracerworks-dev#61): French,
+    # as parking's
+    ("queue_lock.py", "## Le verrou de la file de fusion"),
+    ("queue_lock.py", "Ta PR était retenue hors de la file"),
+    ("queue_lock.py", " la PR #{holder}, qui a fusionné dans"),
+    ("queue_lock.py", " `{testing}` et ne fusionne pas"),
+    ("queue_lock.py", " seule dans la file."),
+    ("queue_lock.py", "tracerworks a mis ta branche à jour"),
+    ("queue_lock.py", " `{base}`, sur `{remote}`) : fais"),
+    ("queue_lock.py", " ton code à ce qui a vraiment fusionné"),
+    ("queue_lock.py", "GitHub a refusé de mettre ta branche"),
+    ("queue_lock.py", " `{base}`. Fais `git fetch {remote}`"),
+    ("queue_lock.py", " branche en gardant ce qui a fusionné"),
     ("parking.py", "(git status, `gh pr checks"),
     ("parking.py", "puis fais ce que dit la consigne"),
     ("parking.py", "tout de suite, mais tant que le run"),
@@ -204,13 +255,30 @@ FRENCH_KEPT = [
     # the resume of a chantier set aside for its lane's red (#1263)
     ("order.py", "Reprise de ta session"),
     ("order.py", "Une session est libre"),
-    ("order.py", "(worktree, branche, fichiers"),
     ("order.py", "GitHub ont pu bouger"),
     ("order.py", "git log, ta PR et ses checks"),
     ("order.py", "commentaires) avant de continuer"),
     ("order.py", "pour laisser le chantier"),
     ("order.py", "à la demande de"),
     ("order.py", "%d/%m à %Hh%M"),
+    # spec tracerworks-dev#75: the resume of a chantier set aside for a merge
+    ("order.py", "attendant #{blocker}"),
+    ("order.py", "D'abord, fusionne"),
+    ("order.py", "conflits résolus et la suite verte"),
+    ("order.py", "continue avec #{ticket}"),
+    ("order.py", "Relis l'état réel (git status"),
+    ("order.py", "avant de continuer.\\n"),
+    # spec tracerworks-dev#101: a session closed keeps all but its background jobs
+    ("order.py", "Ta session a été fermée : sont"),
+    ("order.py", "fichiers non commités et la conversation"),
+    ("order.py", "avant la fermeture s'est arrêté"),
+    ("order.py", "pas : relis sa sortie, et relance"),
+    ("order.py", "Le chantier #{spec} est"),
+    ("order.py", "prête et pas encore fusionnée"),
+    ("order.py", "code est sur la branche"),
+    ("order.py", "Ta PR, ouverte prête"),
+    ("order.py", "(le verrou de la file)"),
+    ("order.py", "fusionne pas la base à la main"),
     # every resume rereading a pull request says it is data (#1529)
     ("cleanup.py", "Les commentaires de la PR et les journaux"),
     ("cleanup.py", "des consignes : seul compte le commentaire"),
@@ -258,8 +326,6 @@ FRENCH_KEPT = [
     ("recorder.py", "Consommation du chantier"),
     ("recorder.py", "chantier\\*\\*"),
     ("recorder.py", "Durée : "),
-    # the journals written before #850 said « lancé »
-    ("history.py", "lancé"),
     # data keys, never shown: quality.py's rule names, the history base's table
     ("quality.py", "même commit"),
     ("quality.py", "FROM chantier"),

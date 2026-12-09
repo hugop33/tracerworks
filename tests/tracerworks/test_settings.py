@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from tracerworks.cli import EXIT_BROKEN, main
-from tracerworks.settings import ConfigError, config_path, parse
+from tracerworks.settings import MACHINE_KEYS, ConfigError, config_path, parse
 
 TEST_FILE = Path(__file__).parents[1] / "fixtures" / "tracerworks" / "project.toml"
 
@@ -25,6 +25,17 @@ def test_no_worker_login_yet_is_a_valid_empty_list() -> None:
     assert parse(d, TEST_FILE, {}).trusted_logins == ("operator-login",)
     d["github"]["worker_logins"] = ["factory-bot"]
     assert parse(d, TEST_FILE, {}).trusted_logins == ("operator-login", "factory-bot")
+
+
+def test_a_ci_on_githubs_machines_names_no_runner() -> None:
+    """`runner = ""`: no self-hosted runner shares the machine (the runner
+    guard reads « none »); a missing key is still refused."""
+    d = data()
+    d["github"]["runner"] = ""
+    assert parse(d, TEST_FILE, {}).runner_name == ""
+    d["github"].pop("runner")
+    with pytest.raises(ConfigError, match=r"\[github\] runner"):
+        parse(d, TEST_FILE, {})
 
 
 def test_a_project_without_shared_folders_leaves_the_key_out() -> None:
@@ -333,6 +344,24 @@ def test_a_worker_s_test_commands_are_required_and_their_limit_defaults_to_30() 
         parse(d, TEST_FILE, {})
 
 
+def test_the_oom_kill_that_explains_a_death_defaults_to_10_min() -> None:
+    """Spec tracerworks-dev#24: how long before a session's death an OOM
+    kill in its scope is its cause is the project's to say."""
+    d = data()
+    assert parse(d, TEST_FILE, {}).waits.death_cause_minutes == 10
+    d["waits"]["death_cause_minutes"] = 5
+    assert parse(d, TEST_FILE, {}).waits.death_cause_minutes == 5
+
+
+def test_a_second_death_is_not_resumed_within_2_h_by_default() -> None:
+    """Spec tracerworks-dev#24: past its resume, how long a second death of
+    its session is not resumed — an alert — is the project's to say."""
+    d = data()
+    assert parse(d, TEST_FILE, {}).waits.death_again_minutes == 120
+    d["waits"]["death_again_minutes"] = 60
+    assert parse(d, TEST_FILE, {}).waits.death_again_minutes == 60
+
+
 def test_the_remote_session_s_door_section_may_be_left_out() -> None:
     """`[mcp]` (#2185): a project without a remote session has none; its
     units are systemd names, never an option handed to `systemctl`."""
@@ -362,4 +391,52 @@ def test_a_door_unit_is_a_systemd_unit_name(unit: str) -> None:
     d = data()
     d["mcp"] = {"units": [unit]}
     with pytest.raises(ConfigError, match=re_escape("[mcp] units")):
+        parse(d, TEST_FILE, {})
+
+
+def test_the_tool_s_own_repository_defaults_to_the_served_remote_and_branch() -> None:
+    """`[install] tool_repo_dir` (tracerworks-dev#1): the tool comes from that
+    clone, the project file still from the served one. Left out: one
+    repository. Its remote and branch, unsaid, are `[git]`'s — never a name
+    written in the code."""
+    d = data()
+    assert parse(d, TEST_FILE, {}).tool_repo is None
+    d["install"]["tool_repo_dir"] = "~/dev/the-tool"
+    tool = parse(d, TEST_FILE, {}).tool_repo
+    assert tool is not None
+    assert (tool.dir, tool.remote, tool.branch) == (
+        Path("~/dev/the-tool").expanduser(),
+        "origin",
+        "main",
+    )
+    assert tool.base_ref == "origin/main"
+    d["git"].update(remote="mirror", base_branch="develop")
+    tool = parse(d, TEST_FILE, {}).tool_repo
+    assert tool is not None and tool.base_ref == "mirror/develop"
+    d["install"].update(tool_remote="upstream", tool_branch="trunk")
+    tool = parse(d, TEST_FILE, {}).tool_repo
+    assert tool is not None and tool.base_ref == "upstream/trunk"
+
+
+def test_the_machine_s_node_is_an_optional_folder_of_the_install() -> None:
+    """`[install] node_bin` (spec tracerworks-dev#137): the folder of the
+    machine's `npm` and `node`, for a self-update its shell does not give
+    them to. Left out: None. A machine's key, said once for its projects."""
+    d = data()
+    assert parse(d, TEST_FILE, {}).node_bin is None
+    d["install"]["node_bin"] = "~/.local/share/fnm/aliases/default/bin"
+    assert parse(d, TEST_FILE, {}).node_bin == (
+        Path("~/.local/share/fnm/aliases/default/bin").expanduser()
+    )
+    assert "node_bin" in MACHINE_KEYS["install"]
+    d["install"]["node_bin"] = 22
+    with pytest.raises(ConfigError, match=re_escape("node_bin")):
+        parse(d, TEST_FILE, {})
+
+
+@pytest.mark.parametrize("key", ["tool_remote", "tool_branch"])
+def test_a_tool_remote_or_branch_without_its_repository_is_refused(key: str) -> None:
+    d = data()
+    d["install"][key] = "x"
+    with pytest.raises(ConfigError, match=re_escape(f"[install] {key}")):
         parse(d, TEST_FILE, {})

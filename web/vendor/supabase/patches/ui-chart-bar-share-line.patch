@@ -1,0 +1,80 @@
+--- a/packages/ui-patterns/src/Chart/charts/chart-bar.tsx
++++ b/packages/ui-patterns/src/Chart/charts/chart-bar.tsx
+@@ -8,6 +8,8 @@ import {
+   Bar,
+   CartesianGrid,
+   Cell,
++  ComposedChart,
++  Line,
+   BarChart as RechartBarChart,
+   ReferenceArea,
+   XAxis,
+@@ -83,6 +85,9 @@ export interface ChartBarProps {
+     width?: number
+     [key: string]: any
+   }
++  // tracerworks patch (ui-chart-bar-share-line.patch): one series drawn as a
++  // line over the bars, on its own axis at the right (a share, 0 to 1)
++  line?: { key: string; color?: string; tickFormatter?: (value: any) => string }
+ }
+ 
+ // [Joshen] JFYI - shouldn't rely on xKey's value to determine if its a time-based format
+@@ -111,6 +116,7 @@ export const ChartBar = ({
+   margin: marginProp,
+   XAxisProps,
+   YAxisProps,
++  line,
+ }: ChartBarProps) => {
+   const prefersReducedMotion = useReducedMotion()
+   const [focusDataIndex, setFocusDataIndex] = useState<number | null>(null)
+@@ -178,6 +184,8 @@ export const ChartBar = ({
+     ...marginProp,
+   }
+ 
++  const Root = line ? ComposedChart : RechartBarChart
++
+   return (
+     <div
+       data-testid="chart-bar"
+@@ -190,7 +198,7 @@ export const ChartBar = ({
+         )}
+         config={chartConfig}
+       >
+-        <RechartBarChart
++        <Root
+           accessibilityLayer
+           data={data}
+           syncId={syncId}
+@@ -310,7 +318,31 @@ export const ChartBar = ({
+               ))}
+             </Bar>
+           )}
+-        </RechartBarChart>
++          {line && (
++            <YAxis
++              yAxisId="right"
++              orientation="right"
++              domain={[0, 1]}
++              width={yAxisWidth ? 36 : 0}
++              hide={!showYAxis}
++              tick={yAxisConfig.tick}
++              tickFormatter={line.tickFormatter}
++              axisLine={{ stroke: CHART_COLORS.AXIS }}
++              tickLine={{ stroke: CHART_COLORS.AXIS }}
++            />
++          )}
++          {line && (
++            <Line
++              yAxisId="right"
++              type="monotone"
++              dataKey={line.key}
++              stroke={line.color ?? color}
++              strokeWidth={1.5}
++              dot={false}
++              isAnimationActive={false}
++            />
++          )}
++        </Root>
+       </ChartContainer>
+ 
+       {hasDateRangeFooter && (

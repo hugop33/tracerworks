@@ -14,6 +14,9 @@ open pull requests of trusted authors: one `CONFLICTING` for
   request, and an alert while it lasts (`alerts.conditions`: Telegram, the
   Quality tab), which `status` says too.
 
+A `CONFLICTING` git merges, tracerworks merged first (`false_conflicts`, spec
+tracerworks-dev#95): it is GitHub's alone, never told.
+
 The episode ends when GitHub says `MERGEABLE` again, or the pull request is
 no longer open: a new conflict is a new episode, told again. `UNKNOWN`
 (GitHub still computing) changes nothing. A pull request of the merge queue
@@ -93,10 +96,14 @@ def tend(
     windows: Collection[int],
     parked: Collection[int],
     tell: Tell,
+    spared: Collection[int] = (),
 ) -> list[str]:
     """One pass: open, tell and close the episodes; what it did, one line
     each. `windows`: the specs whose worker is in its window; `parked`: the
-    specs parked. A failure is said, and tried again at the next pass."""
+    specs parked; `spared`: the pull requests git merged for tracerworks this
+    pass (`false_conflicts`, spec tracerworks-dev#95) — their `CONFLICTING`
+    is GitHub's alone: nothing opened nor told, an open episode left to
+    `MERGEABLE`. A failure is said, and tried again at the next pass."""
     project, minutes = settings.github_repo, settings.waits.conflict_minutes
     base = settings.base_ref
     episodes = open_episodes(db, project)
@@ -111,7 +118,7 @@ def tend(
             _clear(db, project, pull.number, now)
             said.append(texts.CONFLICT_CLEARED.format(pull=pull.number))
             continue
-        if pull.mergeable != "CONFLICTING":
+        if pull.mergeable != "CONFLICTING" or pull.number in spared:
             continue
         if episode is None:
             db.execute(

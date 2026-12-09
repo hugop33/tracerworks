@@ -1,0 +1,50 @@
+{
+  // THE KIT, TYPE-CHECKED WITH ITS OWN SETTINGS (as in an earlier app built on the kit):
+  // those of its monorepo (`vendor/supabase/packages/tsconfig/base.json`:
+  // strict, without our `noUncheckedIndexedAccess` or unused-names rules).
+  // Built first by `npm run typecheck`; the app reads its declarations
+  // instead of re-checking its sources under our stricter rules.
+  "extends": "./vendor/supabase/packages/tsconfig/react-library.json",
+  "compilerOptions": {
+    "composite": true,
+    "declaration": true,
+    "declarationMap": false,
+    "emitDeclarationOnly": true,
+    "incremental": true,
+    "outDir": "./node_modules/.kit-types",
+    "rootDir": "./vendor/supabase/packages",
+    "tsBuildInfoFile": "./node_modules/.kit-types/kit.tsbuildinfo",
+    "module": "esnext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "ui": ["./vendor/supabase/packages/ui/index.tsx"],
+      "ui-patterns/*": ["./vendor/supabase/packages/ui-patterns/src/*"],
+      "icons": ["./vendor/supabase/packages/icons/src/icons/index.ts"],
+      "common": ["./vendor/supabase/packages/common/index.tsx"]
+    }
+  },
+  // The kit's packages the app imports from: `ui` whole (its index
+  // re-exports every component) and the `ui-patterns` modules a screen uses,
+  // with what they import. A module added to a screen is added here.
+  "include": [
+    "./vendor/supabase/packages/ui/index.tsx",
+    "./vendor/supabase/packages/ui/src/**/*",
+    "./vendor/supabase/packages/icons/src/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/PageContainer/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/PageHeader/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/PageSection/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/PageBreadcrumbs/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/form/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/DataInputs/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/info-tooltip.tsx",
+    "./vendor/supabase/packages/ui-patterns/src/Dialogs/ConfirmationModal.tsx",
+    "./vendor/supabase/packages/ui-patterns/src/Admonition/**/*",
+    "./vendor/supabase/packages/ui-patterns/src/Chart/**/*",
+    "./vendor/supabase/packages/common/index.tsx",
+    "./vendor/supabase/packages/common/framework.tsx",
+    "./vendor/supabase/packages/common/helpers.ts"
+  ],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx", "**/*.stories.tsx", "**/__tests__/**"]
+}

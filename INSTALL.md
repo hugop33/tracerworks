@@ -24,6 +24,7 @@ repository on GitHub with a CI.
 12. [Optional: alerts and quotas](#12-optional-alerts-and-quotas)
 13. [Troubleshooting](#13-troubleshooting)
 14. [Update and uninstall](#14-update-and-uninstall)
+15. [Several projects on one machine](#15-several-projects-on-one-machine)
 
 ## 1. Requirements
 
@@ -230,6 +231,20 @@ answer.
 
 ## 10. Serve the dashboard
 
+The dashboard is a web app, the `web/` folder of this repository, built with
+Node 24. A tool installed by `uv tool install` or `pipx` holds no build of
+it: the dashboard would answer « the web app is not built » (503). Either
+install the tool with `self-update` from your clone ([§14](#14-update-and-uninstall)),
+which builds the app beside the copy it installs, or build it once in your
+clone and run the dashboard from there:
+
+```sh
+cd ~/tracerworks-src/web && npm ci && npm run build
+```
+
+and, in the unit below, `ExecStart=/usr/bin/env PYTHONPATH=%h/tracerworks-src/src python3 -m tracerworks serve`.
+Build it again after each `git pull` of the clone.
+
 The dashboard is read only, behind HTTP Basic. Its password lives in
 `secret_file`, readable by you only:
 
@@ -317,6 +332,52 @@ tracerworks merges it.
 uv tool upgrade tracerworks           # or: pipx upgrade tracerworks
 ```
 
+**Or install from your clone, reviewed commits only.** `tracerworks
+self-update` installs a copy of the tool taken from a base branch, never from
+a working tree, with your project file beside it, and writes the launcher
+`<bin_dir>/tracerworks` that runs it. To take the tool from your clone of
+this repository and the project file from your own repository, say so in
+`[install]`:
+
+```toml
+[install]
+tool_repo_dir = "~/tracerworks-src"   # tool_remote, tool_branch: those of [git] unless said
+source_dir = "src/tracerworks"        # in the tool's repository
+config_in_repo = "tracerworks.toml"   # in your repository, reviewed like code
+```
+
+Then, the first time, from the clone checked out on its base branch, and
+`tracerworks self-update` after each update of either repository:
+
+```sh
+PYTHONPATH=~/tracerworks-src/src python3 -m tracerworks \
+    --config ~/your-project/tracerworks.toml self-update
+```
+
+Each install is a folder of `[paths] install_dir` named after both commits
+(`<tool>-<project file>`); a `current` link points at the one that runs, and
+the report says both commits, before and after. A missing clone or branch
+stops it before `current` moves. To go back, point `current` at the previous
+folder (`ln -sfn <folder> current.new && mv -T current.new current`, in
+`install_dir`) and restart the dashboard's unit.
+
+When the tool's commit holds a web app (`web/package.json`), `self-update`
+builds it in the copy with the machine's Node (`npm ci`, `npm run build`).
+It looks for `npm` on its own PATH, then in `[install] node_bin`, then in
+fnm's stable folder (`~/.local/share/fnm/aliases/default/bin`): a plain
+`ssh host tracerworks self-update` is no login shell, and a Node that
+`.bashrc` puts on the PATH is not on it. Name the folder once if your Node
+lives elsewhere:
+
+```toml
+[install]
+node_bin = "~/.nvm/versions/node/v24.11.0/bin"   # holds npm and node
+```
+
+With no `npm` found and an app to build, nothing is archived: the refusal
+says the three places looked and this key. An app whose tree did not change
+since the installed copy is not built again, and needs no Node.
+
 To remove it:
 
 ```sh
@@ -326,3 +387,89 @@ uv tool uninstall tracerworks         # or: pipx uninstall tracerworks
 
 Your worktrees, project file and history base stay where the project file
 put them.
+
+## 15. Several projects on one machine
+
+One tracerworks serves every project of a machine. A **machine file** says
+once what they share, and lists the projects; each project keeps its own
+file, in its own repository, without the machine's sections and keys. Start
+from the commented [`examples/machine.toml`](examples/machine.toml).
+
+- **What is the machine's**: `[paths]` but `cache_dir`, `[serve]`, `[alerts]`;
+  in `[quotas]` the Claude file and status line, the billing token, the
+  included minutes; in `[history]` the base, the journals, the copies and
+  slopes; in `[workers]` the slice and its caps, the operator, the workers'
+  one token, the environment taken out, and `in_flight`; in `[install]` the
+  tool; in `[mcp]` the units. A project file listed by a machine that says
+  one of them is refused, with the file where it belongs.
+- **What stays each project's**: its repository, labels, logins, clone, CI,
+  merge queue, primer, waits, and its names — `tmux_session`,
+  `window_prefix`, `scope_prefix`, `worktree_root`, `cache_dir`, distinct
+  from every other project's. Its own `[workers] in_flight` bounds it alone.
+
+Point `--config` (or `$TRACERWORKS_CONFIG`) at the machine file. The first
+time, its projects' `file` name your clones' project files; run
+`tracerworks self-update` — it installs the tool once and each project's
+file from its own repository, at its base commit, under
+`<install_dir>/current/projects/<slug>/` —, point `file` there, and run it
+again. The launcher then points at the machine file.
+
+On the machine, a spec is `<slug>#<n>`; `status`, `start-next`, `clean` and
+`serve` serve every project, `--project <slug>` keeps one. One relauncher,
+one dashboard: the machine's limits count every project's workers, and each
+line of the relauncher's journal names its project or the machine.
+
+**Adding a project: `tracerworks project add <owner>/<name> [--slug <slug>]`**,
+on the machine. Each step looks at what is there first, and the report says
+each one:
+
+1. the names drawn from the slug (the repository's name, or `--slug`) — tmux
+   session `<slug>`, scope prefix `<slug>-`, worktrees
+   `~/.agent-worktrees-<slug>`, cache `~/.cache/tracerworks/<slug>` — tried
+   against the machine as its load would: a slug taken or a name shared is
+   refused before anything is made, with the remedy;
+2. the workers' token must read the repository (refused otherwise, with the
+   remedy); without a token, the workers use the machine's `gh` login;
+3. the clone, beside the machine's first project's;
+4. its CI: the workflow that runs on `pull_request` (the first by name);
+5. its project file, written beside the machine file
+   (`projects/<slug>/tracerworks.toml`): the example's defaults,
+   `in_flight = 1`, the machine's trusted logins, and every rule the
+   machine's projects deny;
+6. the factory's labels, created where missing;
+7. its `[[project]]` entry in the machine file, which must still load;
+8. Claude Code's trust of its clone (`hasTrustDialogAccepted` in
+   `~/.claude.json`): no first worker stops on "Do you trust this folder?";
+9. a **welcome pull request**, ready, from `tracerworks/welcome`: the
+   session guard (`tools/session_guard/`, from the tool's repository), its
+   rulebook (the first found in the tool's repository or a project's), its
+   hook **added** to an existing `.claude/settings.json`, the skills the
+   repository lacks, the project file, a block **appended** to `CLAUDE.md`,
+   and, without CI, a template `.github/workflows/ci.yml` to complete. What
+   the repository has is never replaced. The merge queue merges it once its
+   CI is green. A **public** repository gets none — it would publish your
+   rulebook, skills and deny rules: that is said, and left to you.
+
+It ends with `Left to do:` — ideally nothing. Run again, it doubles nothing
+and says what is still missing. Until the repository holds its project file,
+`self-update` installs the one the machine lists; once it does, it installs
+the repository's and points the project's entry at that installed copy.
+Then choose the model, the effort and the project's own primer rules, in a
+pull request on that file.
+
+**From your own computer**, the `factory-add` skill
+([`.claude/skills/factory-add`](.claude/skills/factory-add)) runs it over
+ssh in any Claude Code session — "put `<repo>` on the factory" — and hands
+back its report as it is. Copy that folder to `~/.claude/skills/`, and write
+the machine's ssh host in `~/.config/factory-add/host`.
+
+**Removing one: `tracerworks project remove <slug>`** takes its entry out of
+the machine file and forgets what the Settings tab set for it in the state
+file, refused while one of its workers runs and for the last project; its
+repository, clone, file and history stay. A slug the machine no longer
+serves, still in the state file, is ignored by every reader and said once;
+`project remove <slug>` forgets its lines. `project add` refuses a slug
+whose settings there were set for another repository. **Two
+installs of before** become one machine with their names kept — running
+workers need not stop; `tracerworks db-merge <base>` merges the second
+history base into the machine's, each row once.

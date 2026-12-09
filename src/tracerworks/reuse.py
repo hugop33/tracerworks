@@ -19,12 +19,20 @@ the same pull request, when:
   still running, asked again; cancelled (a newer push cut it short), the
   next earlier head is looked at.
 
-The queue stays the net: its full suite runs on the head, brought up to date
-with the base, before any merge. `[merge_queue] reuse = false` switches the
-rule off.
+Before the code diff, **the same file tree** (spec tracerworks-dev#81): a head
+whose tree (`git rev-parse <head>^{tree}`) is an earlier head's is that head,
+file for file — whatever its diff from the base. A chained pull request,
+brought up to date once its parent merged, nothing else merged in between,
+is one (#2868, 01/12: its diff no longer carries its parent's code, its
+files are those already green). The same guards decide: red, nothing;
+still running, asked again; cancelled, the head before.
 
-The diffs are read in the main clone (`repo_dir`), after a fetch of the base
-and of the pull request's head; nothing is checked out.
+The queue stays the net: its full suite runs on the head, brought up to date
+with the base, before any merge. `[merge_queue] reuse = false` switches both
+rules off.
+
+The trees and diffs are read in the main clone (`repo_dir`), after a fetch of
+the base and of the pull request's head; nothing is checked out.
 """
 
 from __future__ import annotations
@@ -41,6 +49,14 @@ NOT_CODE = ("docs/**", "**/*.md")
 MAX_EARLIER = 10
 #: A verdict's reason when git failed: undecided, asked again.
 GIT_FAILED = "git: "
+#: The two rules, as a reuse's reason names them.
+SAME_TREE = "same file tree"
+SAME_DIFF = "same code diff"
+
+
+def rule_of(why: str) -> str:
+    """The rule a reuse's reason (`Verdict.why`, as recorded) names."""
+    return SAME_TREE if why.startswith(SAME_TREE) else SAME_DIFF
 
 
 @dataclass(frozen=True)
@@ -118,6 +134,10 @@ class Code:
             ["git", "-C", self.repo, "fetch", "--quiet", self.remote, sha]
         ).ok
 
+    def tree(self, sha: str) -> str:
+        """The commit's tree: every file, docs included."""
+        return self._git("rev-parse", f"{sha}^{{tree}}").strip()
+
     def diff(self, sha: str) -> CodeDiff:
         base = self._git("merge-base", self.base, sha).strip()
         names = self._git(
@@ -144,33 +164,57 @@ class Code:
 
 def judge(code: Code, pull: int, head: str, earlier: Sequence[Earlier]) -> Verdict:
     """Whether `head` enters on an earlier head's green; `earlier` newest
-    first. The first one with the same code diff decides. Git failing:
+    first. The first one with the same file tree decides; none, the first
+    one with the same code diff (spec tracerworks-dev#81). Git failing:
     undecided, asked again."""
     if not earlier:
         return Verdict(None, "", "no earlier head with a CI run")
     try:
         code.fetch(pull)
-        now = code.diff(head)
-        for before in earlier[:MAX_EARLIER]:
-            if not code.has(before.sha):
+        kept = [before for before in earlier[:MAX_EARLIER] if code.has(before.sha)]
+        tree = code.tree(head)
+        for before in kept:
+            if code.tree(before.sha) != tree:
                 continue
+            verdict = _guarded(before)
+            if verdict is None:
+                continue  # cancelled: the head before
+            if verdict.reused_from:
+                why = f"{SAME_TREE} as {before.sha[:8]}"
+                return Verdict(before.sha, before.url, why)
+            return verdict
+        now = code.diff(head)
+        for before in kept:
             then = code.diff(before.sha)
             if then.patch_id != now.patch_id:
                 continue
-            short = before.sha[:8]
-            if not before.finished:
-                return Verdict(None, "", f"the light lane of {short} still runs", False)
-            if before.conclusion == "cancelled":
-                continue  # a newer push cut it short: it says nothing of the code
-            if not before.green:
-                why = f"the light lane of {short} ended {before.conclusion or '?'}"
-                return Verdict(None, "", why)
+            verdict = _guarded(before)
+            if verdict is None:
+                continue
+            if not verdict.reused_from:
+                return verdict
             both = now.files & code.changed(then.base, now.base)
             if both:
                 files = ", ".join(sorted(both)[:3])
                 why = f"code changed by the base and the pull request: {files}"
                 return Verdict(None, "", why)
-            return Verdict(before.sha, before.url, f"same code diff as {short}")
+            return Verdict(before.sha, before.url, f"{SAME_DIFF} as {before.sha[:8]}")
     except CommandError as exc:
         return Verdict(None, "", f"{GIT_FAILED}{exc}", False)
     return Verdict(None, "", "no earlier head with the same code diff")
+
+
+def _guarded(before: Earlier) -> Verdict | None:
+    """The guards of a matching earlier head: its light lane still running,
+    asked again; red, nothing; green, reused (the caller says why); None:
+    cancelled by a newer push, it says nothing of the code."""
+    short = before.sha[:8]
+    if not before.finished:
+        return Verdict(None, "", f"the light lane of {short} still runs", False)
+    if before.conclusion == "cancelled":
+        return None
+    if not before.green:
+        return Verdict(
+            None, "", f"the light lane of {short} ended {before.conclusion or '?'}"
+        )
+    return Verdict(before.sha, before.url, "")

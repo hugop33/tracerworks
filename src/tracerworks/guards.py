@@ -13,16 +13,27 @@
 `admission` and `next_chantier` are THE decision: `start`, `start-next` and
 the dashboard's next pass (#869) ask them, so that the page never says « will
 launch » where the relauncher would refuse.
+
+On a machine of several projects (spec tracerworks-dev#3) the runners are
+every project's, read as one (`on_the_machine`): one busy raises the
+machine's floor, one unreadable holds every launch, a project without one
+counts none. A pass reads them, and the memory, once (`Reading`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from tracerworks import texts
+from tracerworks import chains, texts
 from tracerworks.frontier import Candidate, Issue, Queue, choose
-from tracerworks.github import RunnerStatus, is_blocked, last_labeled_by, runner_status
+from tracerworks.github import (
+    RunnerStatus,
+    is_blocked,
+    is_closed,
+    last_labeled_by,
+    runner_status,
+)
 from tracerworks.observe import Worker, available_memory_mb
 from tracerworks.process import Runner
 from tracerworks.providers import PROVIDERS, Provider
@@ -51,6 +62,35 @@ def refusals(runner: RunnerStatus, memory_mb: int | None, state: State) -> list[
     return reasons
 
 
+def on_the_machine(runners: Sequence[RunnerStatus]) -> RunnerStatus:
+    """The runners of every project of the machine, as one: unknown when
+    one is, busy when one is, none when no project names one."""
+    if len(runners) == 1:
+        return runners[0]
+    named = [r for r in runners if r.status != "none"]
+    for status, busy in (("unknown", None), ("online", True), ("online", False)):
+        alike = [r for r in named if r.status == status and r.busy == busy]
+        if alike:
+            return RunnerStatus(", ".join(r.name for r in alike), status, busy)
+    if named:
+        return named[0]
+    return RunnerStatus("", "none", None)
+
+
+@dataclass(frozen=True)
+class Reading:
+    """The machine's guards as one pass reads them, once (spec
+    tracerworks-dev#3): every project's runners as one, and the memory."""
+
+    runner: RunnerStatus
+    memory_mb: int | None
+
+
+def read_machine(run: Runner, projects: Sequence[Settings]) -> Reading:
+    runners = [runner_status(run, p.runner_name, p.github_repo) for p in projects]
+    return Reading(on_the_machine(runners), available_memory_mb(projects[0].meminfo))
+
+
 @dataclass(frozen=True)
 class Admission:
     provider: Provider | None  # None: no new worker may start
@@ -68,18 +108,23 @@ def admission(
     over_cap: bool,
     room: str | None = None,
     machine: bool = True,
+    reading: Reading | None = None,
 ) -> Admission:
     """The order (`room`: why no new chantier may start, None: one may),
-    the machine's guards, then the quota cap's route, then the runtime.
+    the machine's guards — as `reading` read them, else read now for this
+    project alone —, then the quota cap's route, then the runtime.
 
     `machine=False`: a session that REPLACES another one — a red resumed on
     the lane it sets aside (#1263) — adds nothing to the machine: only the
     quota and the runtime still say."""
     blocked = [room] if room else []
     if machine:
-        runner = runner_status(run, settings.runner_name, settings.github_repo)
-        memory_mb = available_memory_mb(settings.meminfo)
-        blocked += refusals(runner, memory_mb, state)
+        if reading is None:
+            reading = Reading(
+                runner_status(run, settings.runner_name, settings.github_repo),
+                available_memory_mb(settings.meminfo),
+            )
+        blocked += refusals(reading.runner, reading.memory_mb, state)
     if blocked:
         reasons = "; ".join(blocked)
         return Admission(None, texts.NO_NEW_WORKER.format(reasons=reasons), (*blocked,))
@@ -123,6 +168,18 @@ def next_chantier(
         frozenset({settings.ready_label, settings.launch_label}),
         settings.priority_label,
     )
+    closed: dict[int, bool] = {}
+
+    def unlisted_open(_: int, unlisted: list[int]) -> bool:
+        """For a spec's other tickets (spec tracerworks-dev#75): a blocker
+        absent from the list, its state asked once per pass."""
+        for number in unlisted:
+            if number not in closed:
+                closed[number] = is_closed(run, settings.github_repo, number)
+        return not all(closed[number] for number in unlisted)
+
+    # spec tracerworks-dev#59: chained specs, behind `[chains] early_start`
+    reader = chains.Reader(run, settings, issues) if settings.early_start else None
     return choose(
         issues,
         queue,
@@ -132,6 +189,8 @@ def next_chantier(
         ),
         trusted=lambda issue: issue.author in settings.trusted_logins,
         launched=launched,
+        chained=reader.verdict if reader is not None else None,
+        unlisted_open=unlisted_open,
     )
 
 

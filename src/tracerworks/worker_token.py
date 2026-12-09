@@ -88,11 +88,17 @@ def refused(path: Path, repo: str, fetch: Fetch | None = None) -> str | None:
     """Why a token that IS there may not be used: GitHub refuses it, or could
     not be asked — « unknown » is never « accepted ». None: accepted, or no
     token at all (`missing` says that one)."""
+    status = reach(path, repo, fetch)
+    if status is None or status == 200:
+        return None
+    return texts.WORKER_TOKEN_REFUSED.format(path=path, status=status or "unreachable")
+
+
+def reach(path: Path, repo: str, fetch: Fetch | None = None) -> int | None:
+    """GitHub's answer to a read of `repo` with the token: 200 it reaches
+    it, 0 GitHub could not be asked; None: no token in the file."""
     try:
         token = read(path)
     except TokenMissing:
         return None
-    status = (fetch or fetch_status)(API.format(repo=repo), token)
-    if status == 200:
-        return None
-    return texts.WORKER_TOKEN_REFUSED.format(path=path, status=status or "unreachable")
+    return (fetch or fetch_status)(API.format(repo=repo), token)

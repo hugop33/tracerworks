@@ -167,13 +167,17 @@ def first_green(
 # --- 3. from the spec to production -------------------------------------------------
 
 
-def cycle_times(db: sqlite3.Connection, project: str, now: float) -> dict[str, Any]:
+def cycle_times(
+    db: sqlite3.Connection, project: str, now: float, has_prod: bool = True
+) -> dict[str, Any]:
     """Per chantier delivered in the window, its last merged pull request:
-    spec published → merged → the first successful deployment after."""
+    spec published → merged → the deployment that put it in prod, as
+    `prod.py` keeps it. A
+    project without prod (spec tracerworks-dev#38): nothing of prod."""
     rows = db.execute(
         "SELECT s.number, s.title, s.created_at, max(p.merged_at),"
-        " (SELECT min(d.at) FROM deployment d WHERE d.project = p.project"
-        "  AND d.at >= max(p.merged_at))"
+        " (SELECT l.prod_at FROM pull_merged l WHERE l.project = p.project"
+        "  AND l.spec = p.spec ORDER BY l.merged_at DESC, l.number DESC LIMIT 1)"
         " FROM pull_merged p JOIN spec s ON s.project = p.project AND s.number = p.spec"
         " WHERE p.project = ? GROUP BY s.number HAVING max(p.merged_at) >= ?"
         " ORDER BY max(p.merged_at) DESC",
@@ -190,7 +194,7 @@ def cycle_times(db: sqlite3.Connection, project: str, now: float) -> dict[str, A
         "median_to_prod": _median(
             i["to_prod"] for i in items if i["to_prod"] is not None
         ),
-        "not_in_prod": sum(1 for i in items if i["prod"] is None),
+        "not_in_prod": sum(1 for i in items if i["prod"] is None) if has_prod else None,
         "items": items[:LISTED],
     }
 
@@ -287,18 +291,26 @@ def flaky_failures(
     recognise it flaky: « même commit » when the same job went green later at
     the same commit; « 2 PR » when it failed on a pull request that does not
     touch it, and on another one such within `FLAKY_SPAN`. Read by the
-    Qualité tab (`flaky_tests`) and by the flaky tests' bugs (#2224)."""
+    Qualité tab (`flaky_tests`) and by the flaky tests' bugs (#2224).
+
+    The last green of each (job name, commit) is aggregated once, then joined
+    to the failures: a correlated `EXISTS` replayed per failure over all the
+    project's jobs took 59 s of the Measures tab (#19). A null `completed_at`
+    counts on neither side, as before."""
     rows = db.execute(
-        "SELECT f.test, j.completed_at, r.branch, r.url,"
-        " EXISTS (SELECT 1 FROM ci_job k JOIN ci_run q ON q.project = k.project"
+        "WITH green AS (SELECT k.name, q.head_sha, MAX(k.completed_at) AS last_at"
+        "   FROM ci_job k JOIN ci_run q ON q.project = k.project"
         "   AND q.run_id = k.run_id AND q.attempt = k.attempt"
-        "   WHERE k.project = j.project AND k.name = j.name"
-        "   AND q.head_sha = r.head_sha AND k.conclusion = 'success'"
-        "   AND k.completed_at > j.completed_at)"
+        "   WHERE k.project = ? AND k.conclusion = 'success'"
+        "   GROUP BY k.name, q.head_sha)"
+        " SELECT f.test, j.completed_at, r.branch, r.url,"
+        " COALESCE(g.last_at > j.completed_at, 0)"
         " FROM ci_test_failure f JOIN ci_job j USING (project, job_id)"
         " JOIN ci_run r ON r.project = j.project AND r.run_id = j.run_id"
-        " AND r.attempt = j.attempt WHERE f.project = ? ORDER BY j.completed_at",
-        (project,),
+        " AND r.attempt = j.attempt"
+        " LEFT JOIN green g ON g.name = j.name AND g.head_sha = r.head_sha"
+        " WHERE f.project = ? ORDER BY j.completed_at",
+        (project, project),
     ).fetchall()
     files: dict[str, list[str]] = defaultdict(list)
     for branch, path in db.execute(
@@ -382,6 +394,7 @@ def build_quality(
     now: float,
     operator: str = "",
     human_label: str = "",
+    has_prod: bool = True,
 ) -> dict[str, Any]:
     try:
         db = open_read_only(path)
@@ -406,7 +419,7 @@ def build_quality(
                 "human_label": human_label,
                 "cost": cost_per_pull(db, project, now),
                 "first_green": first_green(db, project, ci_workflow, now),
-                "cycle": cycle_times(db, project, now),
+                "cycle": cycle_times(db, project, now, has_prod),
                 "operator": waiting_operator(db, project, now),
                 "runners": runner_wait(db, project, now),
                 "flaky": flaky_tests(db, project, base_branch),

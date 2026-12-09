@@ -32,7 +32,10 @@ from typing import Any
 from tracerworks.conventions import Conventions
 from tracerworks.process import Runner
 
-PR_FIELDS = "number,title,headRefName,autoMergeRequest,statusCheckRollup,url,mergeable"
+PR_FIELDS = (
+    "number,title,headRefName,headRefOid,autoMergeRequest,statusCheckRollup,url,"
+    "mergeable"
+)
 RECENT_RUNS = 30  # as many as the Control post shows (the operator, 01/10)
 #: Older than this, a run is never « recent », whatever GitHub hands back.
 RECENT_WINDOW = 7 * 86400
@@ -166,6 +169,9 @@ def _pull_requests(
                 "title": str(item.get("title") or ""),
                 "url": str(item.get("url") or ""),
                 "branch": branch,
+                # its head commit: a resume told twice for it (spec
+                # tracerworks-dev#91, `parking.resumes_exhausted`)
+                "head": str(item.get("headRefOid") or "") or None,
                 "spec": parsed[0] if parsed else None,
                 "ci": state,
                 # « Open CI » (#859): the run started last, else one queued
