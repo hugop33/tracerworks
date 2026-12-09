@@ -48,6 +48,11 @@ class Repos:
         subprocess.run(
             ["git", "clone", "--quiet", str(self.origin), str(self.clone)], check=True
         )
+        # the clone's worktrees commit too: an identity of their own, never the
+        # machine's (a fresh CI runner has none)
+        for key, value in (("user.name", "t"), ("user.email", "t@t"),
+                           ("commit.gpgsign", "false")):  # fmt: skip
+            git(self.clone, "config", key, value)
 
     def write(self, files: dict[str, str]) -> None:
         for name, text in files.items():
